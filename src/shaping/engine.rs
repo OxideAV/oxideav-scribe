@@ -480,14 +480,6 @@ pub(crate) fn shape_face_run(
         (None, Some(b)) => b,
         (None, None) => *b"DFLT",
     };
-    let ctx = PlainCtx {
-        font,
-        plan,
-        tag,
-        lang: spec.opts.language,
-        features: &features,
-        space: font.glyph_index(' ').unwrap_or(0),
-    };
     let kern_on = features.contains(b"kern") && !spec.opts.vertical;
     let gpos_kerns = gpos_tag.is_some_and(|t| {
         plan.gpos_features(font, t)
@@ -496,8 +488,23 @@ pub(crate) fn shape_face_run(
     });
     // Legacy `kern` table: used when the font's GPOS offers no `kern`
     // feature for the run's script (the two are alternatives, not
-    // layers).
+    // layers). It is applied below, over the whole run, so the table
+    // engine is not asked for it.
     let legacy_kern = kern_on && !gpos_kerns && font.kern_header_variant().is_some();
+    let engine_features: Vec<[u8; 4]>;
+    let ctx = PlainCtx {
+        font,
+        plan,
+        tag,
+        lang: spec.opts.language,
+        features: if legacy_kern {
+            engine_features = features.iter().copied().filter(|t| t != b"kern").collect();
+            &engine_features
+        } else {
+            &features
+        },
+        space: font.glyph_index(' ').unwrap_or(0),
+    };
 
     let mut glyphs = shape_segments(&ctx, &chars, kern_on && gpos_kerns);
     // GDEF mark class of every glyph, from the face's kept answers.
@@ -513,7 +520,10 @@ pub(crate) fn shape_face_run(
         return shape_general_staged(font, plan, &chars, spec, &tags, &features);
     }
     if legacy_kern {
-        // Invisible glyphs are looked through.
+        // Pair values from the `kern` table, between neighbouring
+        // visible glyphs. Applied here rather than by the table engine
+        // (which was not handed the feature): the run reaches the
+        // engine in pieces, and invisible glyphs are looked through.
         let mut prev: Option<usize> = None;
         for i in 0..glyphs.len() {
             if glyphs[i].hidden() {
@@ -528,113 +538,33 @@ pub(crate) fn shape_face_run(
         }
     }
     if any_mark {
-        attach_marks(&ctx, &marks, &chars, &mut glyphs);
-    }
-    if spec.rtl && kern_on && gpos_kerns {
-        // The table engine reports final advances; a right-to-left
-        // line needs to know which part of a change is pair kerning
-        // (it is laid out on the other side of the glyph).
-        let mut prev: Option<usize> = None;
-        for i in 0..glyphs.len() {
-            if glyphs[i].hidden() || glyphs[i].base != NO_BASE || marks[i] {
-                continue;
+        // In a font that lists a mark-to-mark lookup ahead of a
+        // mark-to-base lookup, the base attachment (applied later, in
+        // LookupList order) is the last word on a mark that both
+        // cover, and two marks on one base land on the same point.
+        // There the stacking is redone from the mark below.
+        let restack = features.contains(b"mark") && features.contains(b"mkmk") && {
+            let engine_tags = PlainTags {
+                gsub: None,
+                gpos: Some(tag),
+            };
+            let gpos = engine_tags.gpos_features(font, plan, spec.opts.language);
+            let lookups = |t: [u8; 4]| {
+                gpos.iter()
+                    .filter(move |f| f.tag == t)
+                    .flat_map(|f| f.lookups.iter().copied())
+            };
+            match (lookups(*b"mkmk").min(), lookups(*b"mark").max()) {
+                (Some(first_stacking), Some(last_base)) => first_stacking < last_base,
+                _ => false,
             }
-            if let Some(p) = prev
-                && glyphs[p].x_adv != i32::from(font.glyph_advance(glyphs[p].gid))
-            {
-                glyphs[p].adj = i32::from(plan.kerning_var(font, glyphs[p].gid, glyphs[i].gid));
-            }
-            prev = Some(i);
-        }
-    }
-    if plan.instance_varies(font)
-        && !plan.engine_applies_instance(font, tag, chars.iter().map(|rc| rc.ch))
-    {
-        // This release of the table engine measures with the default
-        // instance's advances and values (one that measures at the
-        // instance itself needs nothing added); the run is laid out
-        // with the instance's own (`HVAR`, GPOS variation deltas).
-        for g in glyphs.iter_mut().filter(|g| !g.hidden() && g.x_adv != 0) {
-            g.x_adv +=
-                i32::from(plan.advance_varied(font, g.gid)) - i32::from(font.glyph_advance(g.gid));
-        }
-        vary_positioning(font, plan, &marks, &mut glyphs, kern_on && gpos_kerns);
+        };
+        attach_marks(font, plan, &marks, &mut glyphs, restack);
     }
     if spec.opts.vertical {
         make_vertical(font, plan, &mut glyphs);
     }
     glyphs
-}
-
-/// Bring pair kerning and mark anchors of a run measured at the
-/// default instance to the font's current instance: each value is
-/// moved by the difference between its varied and its default form
-/// (GPOS value records and anchors carry variation deltas, OpenType
-/// "Device and VariationIndex tables").
-fn vary_positioning(
-    font: &Font<'_>,
-    plan: &LayoutPlan,
-    marks: &[bool],
-    glyphs: &mut [RunGlyph],
-    kerning: bool,
-) {
-    let mut prev_base: Option<usize> = None;
-    let mut prev: Option<usize> = None;
-    // Movement already applied to the previous mark (a mark stacked on
-    // it moves along).
-    let mut carried = (0i32, 0i32);
-    for i in 0..glyphs.len() {
-        if glyphs[i].hidden() {
-            continue;
-        }
-        if glyphs[i].base == NO_BASE {
-            if !marks[i] {
-                if kerning && let Some(p) = prev_base {
-                    let (a, b) = (glyphs[p].gid, glyphs[i].gid);
-                    let d = plan.kerning_shift(font, a, b);
-                    glyphs[p].x_adv += d;
-                }
-                prev_base = Some(i);
-            }
-            prev = Some(i);
-            carried = (0, 0);
-            continue;
-        }
-        let b = glyphs[i].base as usize;
-        let gid = glyphs[i].gid;
-        let stacked = prev
-            .filter(|&p| p != b && glyphs[p].base != NO_BASE)
-            .and_then(|p| {
-                let m = glyphs[p].gid;
-                Some((
-                    plan.mark_to_mark_var(font, m, gid)?,
-                    font.lookup_mark_to_mark(m, gid)?,
-                ))
-            });
-        let moved = match stacked {
-            Some((v, d)) => (
-                carried.0 + i32::from(v.0) - i32::from(d.0),
-                carried.1 + i32::from(v.1) - i32::from(d.1),
-            ),
-            None => {
-                let base = glyphs[b].gid;
-                match (
-                    plan.mark_to_base_var(font, base, gid),
-                    font.lookup_mark_to_base(base, gid),
-                ) {
-                    (Some(v), Some(d)) => (
-                        i32::from(v.0) - i32::from(d.0),
-                        i32::from(v.1) - i32::from(d.1),
-                    ),
-                    _ => (0, 0),
-                }
-            }
-        };
-        glyphs[i].x_off += moved.0;
-        glyphs[i].y_off += moved.1;
-        carried = moved;
-        prev = Some(i);
-    }
 }
 
 /// The advance width of `gid` at the font's current instance.
@@ -954,7 +884,7 @@ fn shape_segments(ctx: &PlainCtx<'_, '_>, chars: &[RunChar], kern_across: bool) 
                     cluster: rc.cluster,
                     x_off: 0,
                     y_off: 0,
-                    x_adv: i32::from(font.glyph_advance(gid)),
+                    x_adv: advance_at_instance(font, ctx.plan, ctx.plan.instance_varies(font), gid),
                     y_adv: 0,
                     base: NO_BASE,
                     adj: 0,
@@ -1098,147 +1028,69 @@ fn shape_plain(ctx: &PlainCtx<'_, '_>, chars: &[RunChar]) -> (Vec<RunGlyph>, Vec
 }
 
 /// Mark bookkeeping after the table engine: record which glyph each
-/// attached mark hangs from (so the run can be laid out in either
-/// direction), give marks no advance of their own, and settle the
-/// marks that follow another mark.
+/// moved mark hangs from (so the run can be laid out in either
+/// direction) and give marks no advance of their own.
 ///
-/// For such a mark the engine reports either its attachment to the
-/// base or a mark-to-mark adjustment — the latter as a bare delta
-/// from the mark below, without that mark's own displacement. The two
-/// are told apart by asking the engine where the mark goes on the base
-/// alone: an answer that differs from what it reported in context
-/// means the mark was stacked, and it is placed from the mark below.
-/// (Mark-to-mark positioning thus always builds on mark-to-base — the
-/// order "`mark`, then `mkmk`" of the standard-scripts specification —
-/// whatever order the two lookups have in the font.)
+/// The engine reports every offset from the pen position its own
+/// advances lead to. A mark's offset is re-expressed from the pen of
+/// the base glyph before it by adding the advances the engine counted
+/// between the two — the base's and those of the marks in between,
+/// which are then dropped from the line.
+///
+/// With `restack`, a mark that directly follows another mark and has
+/// a mark-to-mark anchor on it is placed from where that mark sits,
+/// whatever the engine reported for it: mark-to-mark positioning
+/// builds on mark-to-base — the order "`mark`, then `mkmk`" of the
+/// standard-scripts specification — whatever order the two lookups
+/// have in the font.
 fn attach_marks(
-    ctx: &PlainCtx<'_, '_>,
+    font: &Font<'_>,
+    plan: &LayoutPlan,
     marks: &[bool],
-    chars: &[RunChar],
     glyphs: &mut [RunGlyph],
+    restack: bool,
 ) {
-    let font = ctx.font;
     let mut last_base: Option<usize> = None;
-    let mut prev: Option<usize> = None;
+    // The mark before the current glyph, when nothing visible stands
+    // between the two.
+    let mut below: Option<usize> = None;
+    // The engine's advances from the base's pen to the current glyph.
+    let mut travelled = 0i32;
     for i in 0..glyphs.len() {
         if glyphs[i].hidden() {
             continue;
         }
-        let before = prev.replace(i);
         if !marks[i] {
             last_base = Some(i);
+            below = None;
+            travelled = glyphs[i].x_adv;
             continue;
         }
         glyphs[i].adj = 0;
-        let Some(b) = last_base else {
-            glyphs[i].x_adv = 0;
-            continue;
-        };
-        let between: i32 = glyphs[b..i].iter().map(|g| g.x_adv).sum();
-        let positioned = glyphs[i].x_adv == 0 && (glyphs[i].x_off != 0 || glyphs[i].y_off != 0);
-        let below = before.filter(|&p| p > b);
-        if positioned && below.is_none() {
-            // On the base: re-express the offset from the base's pen.
-            glyphs[i].x_off += between;
-            glyphs[i].base = b as u32;
-        } else if positioned && let Some(p) = below {
-            let on_base = (glyphs[i].x_off + between, glyphs[i].y_off);
-            match base_anchor_delta(ctx, chars, &glyphs[b], &glyphs[i]) {
-                Probe::Attached(dx, dy) if (dx, dy) != on_base => {
-                    stack_on(glyphs, b, p, i);
-                }
-                Probe::Unattached => stack_on(glyphs, b, p, i),
-                _ => {
-                    glyphs[i].x_off = on_base.0;
-                    glyphs[i].base = b as u32;
-                }
-            }
-        } else if below.is_some() {
-            // A mark after other marks that the engine left alone.
-            let anchor = match base_anchor_delta(ctx, chars, &glyphs[b], &glyphs[i]) {
-                Probe::Attached(dx, dy) => Some((dx, dy)),
-                Probe::Unattached => None,
-                // The pair shapes differently on its own; ask the
-                // font's mark-to-base data directly.
-                Probe::Unknown => ctx
-                    .plan
-                    .mark_to_base_var(font, glyphs[b].gid, glyphs[i].gid)
-                    .map(|(dx, dy)| {
-                        (
-                            i32::from(dx) + glyphs[b].x_off,
-                            i32::from(dy) + glyphs[b].y_off,
-                        )
-                    }),
-            };
-            if let Some((dx, dy)) = anchor {
-                glyphs[i].x_off = dx;
-                glyphs[i].y_off = dy;
+        if let Some(b) = last_base {
+            let stacked = below.filter(|_| restack).and_then(|p| {
+                let (dx, dy) = plan.mark_to_mark_var(font, glyphs[p].gid, glyphs[i].gid)?;
+                // Where the mark below sits, from the base's pen.
+                let below_x = if glyphs[p].base == NO_BASE {
+                    glyphs[p].x_off + glyphs[b..p].iter().map(|g| g.x_adv).sum::<i32>()
+                } else {
+                    glyphs[p].x_off
+                };
+                Some((below_x + i32::from(dx), glyphs[p].y_off + i32::from(dy)))
+            });
+            if let Some((x, y)) = stacked {
+                glyphs[i].x_off = x;
+                glyphs[i].y_off = y;
+                glyphs[i].base = b as u32;
+            } else if glyphs[i].x_off != 0 || glyphs[i].y_off != 0 {
+                glyphs[i].x_off += travelled;
                 glyphs[i].base = b as u32;
             }
         }
         // A mark takes no room on the line (GDEF class 3).
+        travelled += glyphs[i].x_adv;
         glyphs[i].x_adv = 0;
-    }
-}
-
-/// Place mark `i`, whose offsets are a delta from the mark `p` below
-/// it, from where `p` actually sits on base `b`.
-fn stack_on(glyphs: &mut [RunGlyph], b: usize, p: usize, i: usize) {
-    let below_x = if glyphs[p].base == NO_BASE {
-        glyphs[p].x_off + glyphs[b..p].iter().map(|g| g.x_adv).sum::<i32>()
-    } else {
-        glyphs[p].x_off
-    };
-    glyphs[i].x_off += below_x;
-    glyphs[i].y_off += glyphs[p].y_off;
-    glyphs[i].base = b as u32;
-}
-
-/// What shaping a base and a mark on their own says about the pair.
-enum Probe {
-    /// The active lookups attach the mark at `(dx, dy)` from the
-    /// base's pen position.
-    Attached(i32, i32),
-    /// They leave it alone.
-    Unattached,
-    /// The two glyphs are not what the pair shapes to in isolation.
-    Unknown,
-}
-
-/// Where the active lookups put `mark` on `base` when nothing stands
-/// between them. Asked of the table engine itself, by shaping the two
-/// characters on their own, so only the run's active mark-to-base
-/// lookups answer.
-fn base_anchor_delta(
-    ctx: &PlainCtx<'_, '_>,
-    chars: &[RunChar],
-    base: &RunGlyph,
-    mark: &RunGlyph,
-) -> Probe {
-    let font = ctx.font;
-    let source = |g: &RunGlyph| {
-        chars
-            .iter()
-            .find(|rc| rc.cluster == g.cluster && font.glyph_index(rc.ch) == Some(g.gid))
-            .map(|rc| rc.ch)
-    };
-    let (Some(b), Some(m)) = (source(base), source(mark)) else {
-        return Probe::Unknown;
-    };
-    let pair: String = [b, m].into_iter().collect();
-    let shaped = font.shape(&pair, ctx.tag, ctx.lang, ctx.features);
-    match shaped.as_slice() {
-        [b, m] if b.glyph_id == base.gid && m.glyph_id == mark.gid => {
-            if m.x_advance == 0 && (m.x_offset != 0 || m.y_offset != 0) {
-                Probe::Attached(
-                    m.x_offset + b.x_advance + (base.x_off - b.x_offset),
-                    m.y_offset + (base.y_off - b.y_offset),
-                )
-            } else {
-                Probe::Unattached
-            }
-        }
-        _ => Probe::Unknown,
+        below = Some(i);
     }
 }
 

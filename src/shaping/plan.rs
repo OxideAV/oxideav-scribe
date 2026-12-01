@@ -113,14 +113,7 @@ struct InstanceMemo {
     tagged: bool,
     /// Whether `coords` is anything other than the default instance.
     varies: bool,
-    /// Whether the font parser's run engine already reports advances
-    /// (and positioning values) at the installed instance; `None`
-    /// until a probe settled it (see
-    /// [`LayoutPlan::engine_applies_instance`]).
-    engine_varies: Option<bool>,
     kerning: HashMap<(u16, u16), i16>,
-    /// Varied minus default pair adjustment.
-    kerning_shift: HashMap<(u16, u16), i32>,
     mark_to_base: HashMap<(u16, u16), Option<(i16, i16)>>,
     mark_to_mark: HashMap<(u16, u16), Option<(i16, i16)>>,
     /// Keyed by `(lookup index, glyph)`.
@@ -147,9 +140,7 @@ impl InstanceMemo {
         self.coords.extend(now.iter().map(|c| c.to_bits()));
         self.tagged = true;
         self.varies = font.is_variable() && font.normalised_coords().iter().any(|&c| c != 0.0);
-        self.engine_varies = None;
         self.kerning.clear();
-        self.kerning_shift.clear();
         self.mark_to_base.clear();
         self.mark_to_mark.clear();
         self.single_pos.clear();
@@ -462,69 +453,6 @@ impl LayoutPlan {
         memo.varies
     }
 
-    /// Does the font parser's run engine (`Font::shape`) measure at
-    /// the installed variation instance — advances with their `HVAR`
-    /// delta, positioning values with their variation deltas — or at
-    /// the default instance, leaving the instance to the caller?
-    ///
-    /// Releases of the parser differ, so the engine is asked: one of
-    /// `candidates` whose advance differs between the default and the
-    /// installed instance is shaped on its own with no features, and
-    /// the advance that comes back tells which it is. The answer is
-    /// kept for the instance. `false` (and nothing kept) when no
-    /// candidate's advance varies — then there is no advance delta to
-    /// apply either way.
-    pub(crate) fn engine_applies_instance(
-        &self,
-        font: &Font<'_>,
-        script_tag: [u8; 4],
-        candidates: impl Iterator<Item = char>,
-    ) -> bool {
-        {
-            let mut memo = self.instance.lock().unwrap_or_else(|e| e.into_inner());
-            memo.retag(font);
-            if !memo.varies {
-                return false;
-            }
-            if let Some(known) = memo.engine_varies {
-                return known;
-            }
-        }
-        // The run's own characters first, then a few that most fonts
-        // have and vary.
-        const COMMON: [char; 8] = ['n', 'H', 'o', '0', 'a', 'e', 'm', ' '];
-        let mut buf = [0u8; 4];
-        for c in candidates.take(64).chain(COMMON) {
-            let Some(gid) = font.glyph_index(c).filter(|&g| g != 0) else {
-                continue;
-            };
-            let default = i32::from(font.glyph_advance(gid));
-            let varied = i32::from(font.glyph_advance_varied(gid));
-            if default == varied {
-                continue;
-            }
-            let shaped = font.shape(c.encode_utf8(&mut buf), script_tag, None, &[]);
-            let [only] = shaped.as_slice() else {
-                continue;
-            };
-            if only.glyph_id != gid {
-                continue;
-            }
-            let applies = if only.x_advance == varied {
-                true
-            } else if only.x_advance == default {
-                false
-            } else {
-                continue;
-            };
-            let mut memo = self.instance.lock().unwrap_or_else(|e| e.into_inner());
-            memo.retag(font);
-            memo.engine_varies = Some(applies);
-            return applies;
-        }
-        false
-    }
-
     /// `Font::lookup_kerning_var`, kept per glyph pair and instance.
     pub(crate) fn kerning_var(&self, font: &Font<'_>, left: u16, right: u16) -> i16 {
         self.instance_value(
@@ -532,20 +460,6 @@ impl LayoutPlan {
             |m| &mut m.kerning,
             (left, right),
             || font.lookup_kerning_var(left, right),
-        )
-    }
-
-    /// How far the instance moves a pair adjustment: the varied value
-    /// minus the default instance's, kept per glyph pair and instance.
-    pub(crate) fn kerning_shift(&self, font: &Font<'_>, left: u16, right: u16) -> i32 {
-        self.instance_value(
-            font,
-            |m| &mut m.kerning_shift,
-            (left, right),
-            || {
-                i32::from(font.lookup_kerning_var(left, right))
-                    - i32::from(font.lookup_kerning(left, right))
-            },
         )
     }
 

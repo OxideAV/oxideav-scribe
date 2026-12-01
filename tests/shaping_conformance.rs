@@ -1012,16 +1012,6 @@ fn load_expected() -> BTreeMap<(String, String), (String, String)> {
 /// listed here that starts to agree fails the test, so the list cannot
 /// go stale.
 const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
-    // Digits forced into a right-to-left run (the reference tool does
-    // no bidi analysis): their pair kerning is authored as an advance
-    // change only, which the font parser's pair query cannot tell
-    // from the placement-plus-advance records of right-to-left
-    // letters. Real text puts digits in left-to-right runs.
-    ("sfarabic", "arabic-digits"),
-    // The font's `abvs` contextual lookup (type 5 with a
-    // mark-attachment-class filter, calling a ligature lookup) is not
-    // applied by the font parser.
-    ("notokannada", "kannada-matras"),
     // Two marks on one base in a font that lists its mark-to-mark
     // lookup *before* its mark-to-base lookups. Applied literally in
     // that order the second mark's stacking is overwritten and both
@@ -1039,13 +1029,17 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     ("arialunicode", "thai-tone-marks"),
     ("arialunicode", "thai-below-vowels"),
     ("arialunicode", "thai-sara-am"),
-    // A font written for the older Indic shaping model (script tag
-    // `deva` only): its matra and reph placement conventions are not
-    // described in the staged specification beyond "all features are
-    // applied to Consonant + Halant sequences".
-    ("arialunicode", "deva-pre-base-matra"),
-    ("arialunicode", "deva-reph"),
-    ("arialunicode", "deva-marks"),
+    // A tone mark over an above-base vowel in a font whose `ccmp`
+    // swaps the tone mark for a variant glyph and whose mark-to-mark
+    // lookup lists that variant (mark1) on the vowel sign (mark2):
+    // the lookup is applied as the GPOS chapter describes ("the glyph
+    // preceding the mark1 glyph ... covered by the mark2 Coverage"),
+    // so the variant sits on the vowel sign's attachment point, 131
+    // units from where the reference tool leaves it (at the pen
+    // position, the lookup not acting). The staged documentation
+    // gives no condition under which the lookup would not act.
+    ("tahoma", "thai-tone-marks"),
+    ("tahoma", "thai-sentence"),
 ];
 
 #[test]
