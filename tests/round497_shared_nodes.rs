@@ -369,3 +369,43 @@ fn kept_layout_measurements_never_change_a_layout() {
         debug(&layout_text(&build(None), other, 16.0, &opts).unwrap())
     );
 }
+
+/// Advances at a variation instance are the instance's own — the
+/// `HVAR` delta and the varied pair adjustment applied exactly once,
+/// whichever of the two is done by the font parser's run engine and
+/// whichever by this crate (releases of the parser differ; the shaper
+/// asks the engine which it is).
+///
+/// Expected values: a black-box shaper run on the same font and
+/// instance, in font units —
+/// `hb-shape --variations="opsz=14,wght=700" --no-glyph-names
+/// --no-clusters tests/fixtures/InterVariable.ttf "AVAV To"`.
+#[test]
+fn instance_advances_are_applied_exactly_once() {
+    let mut face = ttf(INTER);
+    face.set_variation_coords(&[14.0, 700.0]).unwrap();
+    let upem = f32::from(face.units_per_em());
+    let chain = FaceChain::new(face);
+    let shaped = chain.shape("AVAV To", upem).unwrap();
+    let got: Vec<(u16, i32)> = shaped
+        .iter()
+        .map(|g| (g.glyph_id, g.x_advance.round() as i32))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (2, 1367),
+            (457, 1367),
+            (2, 1367),
+            (457, 1529),
+            (1771, 485),
+            (412, 1207),
+            (792, 1256),
+        ]
+    );
+    // And again from the kept values.
+    assert_eq!(
+        debug(&chain.shape("AVAV To", upem).unwrap()),
+        debug(&shaped)
+    );
+}

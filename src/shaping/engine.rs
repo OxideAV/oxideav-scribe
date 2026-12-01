@@ -547,10 +547,13 @@ pub(crate) fn shape_face_run(
             prev = Some(i);
         }
     }
-    if plan.instance_varies(font) {
-        // The table engine measures with the default instance's
-        // advances; the run is laid out with the instance's own
-        // (`HVAR`).
+    if plan.instance_varies(font)
+        && !plan.engine_applies_instance(font, tag, chars.iter().map(|rc| rc.ch))
+    {
+        // This release of the table engine measures with the default
+        // instance's advances and values (one that measures at the
+        // instance itself needs nothing added); the run is laid out
+        // with the instance's own (`HVAR`, GPOS variation deltas).
         for g in glyphs.iter_mut().filter(|g| !g.hidden() && g.x_adv != 0) {
             g.x_adv +=
                 i32::from(plan.advance_varied(font, g.gid)) - i32::from(font.glyph_advance(g.gid));
