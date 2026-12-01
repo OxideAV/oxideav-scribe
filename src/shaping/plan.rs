@@ -86,6 +86,69 @@ pub(crate) struct LayoutPlan {
     /// "dynamic character properties"), keyed by script tag, feature
     /// and the two characters tried.
     forms: Mutex<HashMap<FormKey, bool>>,
+    /// Positioning values that depend on the variation instance, for
+    /// the instance currently installed on the font (see
+    /// [`InstanceMemo`]).
+    instance: Mutex<InstanceMemo>,
+}
+
+/// Instance-dependent positioning values, kept for one variation
+/// instance at a time.
+///
+/// The variation-aware parser lookups (pair adjustment, mark anchors,
+/// single adjustment, `HVAR` advances) resolve their deltas against
+/// the `GDEF` item variation store, which the parser reads from the
+/// table on every call — tens of microseconds per glyph pair. Their
+/// results depend only on the glyphs and on the installed instance, so
+/// they are kept here, tagged with the coordinates they were resolved
+/// at: a lookup made under other coordinates empties the memo first.
+/// Each map is bounded ([`MAX_INSTANCE_ENTRIES`]); a full map is
+/// emptied rather than grown.
+#[derive(Debug, Default)]
+struct InstanceMemo {
+    /// Bit patterns of the font's user-space coordinates the entries
+    /// were resolved at.
+    coords: Vec<u32>,
+    /// `false` until the first lookup tagged the memo.
+    tagged: bool,
+    /// Whether `coords` is anything other than the default instance.
+    varies: bool,
+    kerning: HashMap<(u16, u16), i16>,
+    /// Varied minus default pair adjustment.
+    kerning_shift: HashMap<(u16, u16), i32>,
+    mark_to_base: HashMap<(u16, u16), Option<(i16, i16)>>,
+    mark_to_mark: HashMap<(u16, u16), Option<(i16, i16)>>,
+    /// Keyed by `(lookup index, glyph)`.
+    single_pos: HashMap<(u16, u16), Option<oxideav_ttf::PosValue>>,
+    advances: HashMap<u16, i16>,
+}
+
+/// Most entries one map of the instance memo keeps (about 200 KiB
+/// per map when full).
+const MAX_INSTANCE_ENTRIES: usize = 16_384;
+
+impl InstanceMemo {
+    /// Make the memo describe the instance installed on `font`,
+    /// dropping entries resolved at another one.
+    fn retag(&mut self, font: &Font<'_>) {
+        let now = font.variation_coords();
+        if self.tagged
+            && self.coords.len() == now.len()
+            && self.coords.iter().zip(now).all(|(a, b)| *a == b.to_bits())
+        {
+            return;
+        }
+        self.coords.clear();
+        self.coords.extend(now.iter().map(|c| c.to_bits()));
+        self.tagged = true;
+        self.varies = font.is_variable() && font.normalised_coords().iter().any(|&c| c != 0.0);
+        self.kerning.clear();
+        self.kerning_shift.clear();
+        self.mark_to_base.clear();
+        self.mark_to_mark.clear();
+        self.single_pos.clear();
+        self.advances.clear();
+    }
 }
 
 /// `(script tag, feature tag, first character, second character)`.
@@ -349,6 +412,128 @@ impl LayoutPlan {
             | u64::from(result.unwrap_or(0));
         slot.store(packed, Ordering::Relaxed);
         result
+    }
+
+    /// Look `key` up in one map of the instance memo, resolving it
+    /// with `resolve` (outside the lock) when it is not there.
+    fn instance_value<K: std::hash::Hash + Eq + Copy, V: Copy>(
+        &self,
+        font: &Font<'_>,
+        map: impl Fn(&mut InstanceMemo) -> &mut HashMap<K, V>,
+        key: K,
+        resolve: impl FnOnce() -> V,
+    ) -> V {
+        {
+            let mut memo = self.instance.lock().unwrap_or_else(|e| e.into_inner());
+            memo.retag(font);
+            if let Some(&kept) = map(&mut memo).get(&key) {
+                return kept;
+            }
+        }
+        let value = resolve();
+        let mut memo = self.instance.lock().unwrap_or_else(|e| e.into_inner());
+        // Another thread may have shaped with a different font view
+        // of the same plan in between only if the plan were shared
+        // across instances, which a `Face` never does; retagging keeps
+        // the entry honest regardless.
+        memo.retag(font);
+        let map = map(&mut memo);
+        if map.len() >= MAX_INSTANCE_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, value);
+        value
+    }
+
+    /// `true` when a variation instance other than the default is
+    /// installed on `font`.
+    pub(crate) fn instance_varies(&self, font: &Font<'_>) -> bool {
+        if !font.is_variable() {
+            return false;
+        }
+        let mut memo = self.instance.lock().unwrap_or_else(|e| e.into_inner());
+        memo.retag(font);
+        memo.varies
+    }
+
+    /// `Font::lookup_kerning_var`, kept per glyph pair and instance.
+    pub(crate) fn kerning_var(&self, font: &Font<'_>, left: u16, right: u16) -> i16 {
+        self.instance_value(
+            font,
+            |m| &mut m.kerning,
+            (left, right),
+            || font.lookup_kerning_var(left, right),
+        )
+    }
+
+    /// How far the instance moves a pair adjustment: the varied value
+    /// minus the default instance's, kept per glyph pair and instance.
+    pub(crate) fn kerning_shift(&self, font: &Font<'_>, left: u16, right: u16) -> i32 {
+        self.instance_value(
+            font,
+            |m| &mut m.kerning_shift,
+            (left, right),
+            || {
+                i32::from(font.lookup_kerning_var(left, right))
+                    - i32::from(font.lookup_kerning(left, right))
+            },
+        )
+    }
+
+    /// `Font::lookup_mark_to_base_var`, kept per pair and instance.
+    pub(crate) fn mark_to_base_var(
+        &self,
+        font: &Font<'_>,
+        base: u16,
+        mark: u16,
+    ) -> Option<(i16, i16)> {
+        self.instance_value(
+            font,
+            |m| &mut m.mark_to_base,
+            (base, mark),
+            || font.lookup_mark_to_base_var(base, mark),
+        )
+    }
+
+    /// `Font::lookup_mark_to_mark_var`, kept per pair and instance.
+    pub(crate) fn mark_to_mark_var(
+        &self,
+        font: &Font<'_>,
+        below: u16,
+        above: u16,
+    ) -> Option<(i16, i16)> {
+        self.instance_value(
+            font,
+            |m| &mut m.mark_to_mark,
+            (below, above),
+            || font.lookup_mark_to_mark_var(below, above),
+        )
+    }
+
+    /// `Font::gpos_apply_lookup_type_1_var`, kept per lookup, glyph
+    /// and instance.
+    pub(crate) fn single_pos_var(
+        &self,
+        font: &Font<'_>,
+        lookup: u16,
+        gid: u16,
+    ) -> Option<oxideav_ttf::PosValue> {
+        self.instance_value(
+            font,
+            |m| &mut m.single_pos,
+            (lookup, gid),
+            || font.gpos_apply_lookup_type_1_var(lookup, gid),
+        )
+    }
+
+    /// `Font::glyph_advance_varied`, kept per glyph and instance.
+    pub(crate) fn advance_varied(&self, font: &Font<'_>, gid: u16) -> i16 {
+        self.instance_value(
+            font,
+            |m| &mut m.advances,
+            gid,
+            || font.glyph_advance_varied(gid),
+        )
     }
 
     /// The kept resolution of one stage of the staged engine for a

@@ -629,7 +629,7 @@ impl Buffer {
     ) -> Vec<RunGlyph> {
         let n = self.glyphs.len();
         let space = font.glyph_index(' ').unwrap_or(0);
-        let varies = crate::shaping::engine::instance_varies(font);
+        let varies = plan.instance_varies(font);
         let mut out: Vec<RunGlyph> = self
             .glyphs
             .iter()
@@ -641,7 +641,7 @@ impl Buffer {
                 x_adv: if g.ignorable {
                     0
                 } else {
-                    crate::shaping::engine::advance_at_instance(font, varies, g.gid)
+                    crate::shaping::engine::advance_at_instance(font, plan, varies, g.gid)
                 },
                 y_adv: 0,
                 base: NO_BASE,
@@ -677,7 +677,7 @@ impl Buffer {
                         if self.slot[i] == SKIPPED {
                             continue;
                         }
-                        if let Some(v) = font.gpos_apply_lookup_type_1_var(lookup.index, g.gid) {
+                        if let Some(v) = plan.single_pos_var(font, lookup.index, g.gid) {
                             g.x_off += i32::from(v.x_placement);
                             g.y_off += i32::from(v.y_placement);
                             g.x_adv += i32::from(v.x_advance);
@@ -695,7 +695,7 @@ impl Buffer {
                             continue;
                         }
                         if let Some(p) = prev {
-                            let k = i32::from(font.lookup_kerning_var(out[p].gid, out[i].gid));
+                            let k = i32::from(plan.kerning_var(font, out[p].gid, out[i].gid));
                             out[p].x_adv += k;
                             out[p].adj += k;
                         }
@@ -763,7 +763,7 @@ impl Buffer {
                         if attach[i].is_some() || self.slot[i] == SKIPPED {
                             continue;
                         }
-                        if let Some((dx, dy)) = font.lookup_mark_to_base_var(out[b].gid, out[i].gid)
+                        if let Some((dx, dy)) = plan.mark_to_base_var(font, out[b].gid, out[i].gid)
                         {
                             attach[i] = Some((b, i32::from(dx), i32::from(dy)));
                         }
@@ -841,7 +841,7 @@ impl Buffer {
                     && let Some(p) = prev
                     && is_mark[p]
                     && same_component(&self.glyphs[p], &self.glyphs[i])
-                    && let Some((dx, dy)) = font.lookup_mark_to_mark_var(out[p].gid, out[i].gid)
+                    && let Some((dx, dy)) = plan.mark_to_mark_var(font, out[p].gid, out[i].gid)
                 {
                     attach[i] = Some((p, i32::from(dx), i32::from(dy)));
                 }

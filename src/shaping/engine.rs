@@ -482,6 +482,7 @@ pub(crate) fn shape_face_run(
     };
     let ctx = PlainCtx {
         font,
+        plan,
         tag,
         lang: spec.opts.language,
         features: &features,
@@ -541,23 +542,23 @@ pub(crate) fn shape_face_run(
             if let Some(p) = prev
                 && glyphs[p].x_adv != i32::from(font.glyph_advance(glyphs[p].gid))
             {
-                glyphs[p].adj = i32::from(font.lookup_kerning_var(glyphs[p].gid, glyphs[i].gid));
+                glyphs[p].adj = i32::from(plan.kerning_var(font, glyphs[p].gid, glyphs[i].gid));
             }
             prev = Some(i);
         }
     }
-    if instance_varies(font) {
+    if plan.instance_varies(font) {
         // The table engine measures with the default instance's
         // advances; the run is laid out with the instance's own
         // (`HVAR`).
         for g in glyphs.iter_mut().filter(|g| !g.hidden() && g.x_adv != 0) {
             g.x_adv +=
-                i32::from(font.glyph_advance_varied(g.gid)) - i32::from(font.glyph_advance(g.gid));
+                i32::from(plan.advance_varied(font, g.gid)) - i32::from(font.glyph_advance(g.gid));
         }
-        vary_positioning(font, &marks, &mut glyphs, kern_on && gpos_kerns);
+        vary_positioning(font, plan, &marks, &mut glyphs, kern_on && gpos_kerns);
     }
     if spec.opts.vertical {
-        make_vertical(font, &mut glyphs);
+        make_vertical(font, plan, &mut glyphs);
     }
     glyphs
 }
@@ -567,7 +568,13 @@ pub(crate) fn shape_face_run(
 /// moved by the difference between its varied and its default form
 /// (GPOS value records and anchors carry variation deltas, OpenType
 /// "Device and VariationIndex tables").
-fn vary_positioning(font: &Font<'_>, marks: &[bool], glyphs: &mut [RunGlyph], kerning: bool) {
+fn vary_positioning(
+    font: &Font<'_>,
+    plan: &LayoutPlan,
+    marks: &[bool],
+    glyphs: &mut [RunGlyph],
+    kerning: bool,
+) {
     let mut prev_base: Option<usize> = None;
     let mut prev: Option<usize> = None;
     // Movement already applied to the previous mark (a mark stacked on
@@ -581,8 +588,7 @@ fn vary_positioning(font: &Font<'_>, marks: &[bool], glyphs: &mut [RunGlyph], ke
             if !marks[i] {
                 if kerning && let Some(p) = prev_base {
                     let (a, b) = (glyphs[p].gid, glyphs[i].gid);
-                    let d = i32::from(font.lookup_kerning_var(a, b))
-                        - i32::from(font.lookup_kerning(a, b));
+                    let d = plan.kerning_shift(font, a, b);
                     glyphs[p].x_adv += d;
                 }
                 prev_base = Some(i);
@@ -598,7 +604,7 @@ fn vary_positioning(font: &Font<'_>, marks: &[bool], glyphs: &mut [RunGlyph], ke
             .and_then(|p| {
                 let m = glyphs[p].gid;
                 Some((
-                    font.lookup_mark_to_mark_var(m, gid)?,
+                    plan.mark_to_mark_var(font, m, gid)?,
                     font.lookup_mark_to_mark(m, gid)?,
                 ))
             });
@@ -610,7 +616,7 @@ fn vary_positioning(font: &Font<'_>, marks: &[bool], glyphs: &mut [RunGlyph], ke
             None => {
                 let base = glyphs[b].gid;
                 match (
-                    font.lookup_mark_to_base_var(base, gid),
+                    plan.mark_to_base_var(font, base, gid),
                     font.lookup_mark_to_base(base, gid),
                 ) {
                     (Some(v), Some(d)) => (
@@ -628,17 +634,16 @@ fn vary_positioning(font: &Font<'_>, marks: &[bool], glyphs: &mut [RunGlyph], ke
     }
 }
 
-/// `true` when a variation instance other than the default is
-/// installed on `font`.
-pub(crate) fn instance_varies(font: &Font<'_>) -> bool {
-    font.is_variable() && font.normalised_coords().iter().any(|&c| c != 0.0)
-}
-
 /// The advance width of `gid` at the font's current instance.
 #[inline]
-pub(crate) fn advance_at_instance(font: &Font<'_>, varies: bool, gid: u16) -> i32 {
+pub(crate) fn advance_at_instance(
+    font: &Font<'_>,
+    plan: &LayoutPlan,
+    varies: bool,
+    gid: u16,
+) -> i32 {
     if varies {
-        i32::from(font.glyph_advance_varied(gid))
+        i32::from(plan.advance_varied(font, gid))
     } else {
         i32::from(font.glyph_advance(gid))
     }
@@ -703,7 +708,7 @@ fn shape_general_staged(
         kern_on && !gpos.iter().any(|f| &f.tag == b"kern") && font.kern_header_variant().is_some();
     let mut out = buffer.position(font, plan, &lookups, legacy_kern, true, spec.rtl);
     if spec.opts.vertical {
-        make_vertical(font, &mut out);
+        make_vertical(font, plan, &mut out);
     }
     out
 }
@@ -767,6 +772,8 @@ fn presentation_composite(a: char, b: char) -> Option<char> {
 /// Everything the table engine needs for one call.
 struct PlainCtx<'f, 'a> {
     font: &'f Font<'a>,
+    /// The font's kept layout facts.
+    plan: &'f LayoutPlan,
     tag: [u8; 4],
     lang: Option<[u8; 4]>,
     features: &'f [[u8; 4]],
@@ -896,7 +903,7 @@ fn shape_segments(ctx: &PlainCtx<'_, '_>, chars: &[RunChar], kern_across: bool) 
             && let Some(l) = *kern_left
             && let Some(r) = (first..out.len()).find(|&i| !out[i].hidden())
         {
-            let k = i32::from(font.lookup_kerning_var(out[l].gid, out[r].gid));
+            let k = i32::from(ctx.plan.kerning_var(font, out[l].gid, out[r].gid));
             out[l].x_adv += k;
         }
         *pending_boundary = false;
@@ -1150,8 +1157,9 @@ fn attach_marks(
                 Probe::Unattached => None,
                 // The pair shapes differently on its own; ask the
                 // font's mark-to-base data directly.
-                Probe::Unknown => font
-                    .lookup_mark_to_base_var(glyphs[b].gid, glyphs[i].gid)
+                Probe::Unknown => ctx
+                    .plan
+                    .mark_to_base_var(font, glyphs[b].gid, glyphs[i].gid)
                     .map(|(dx, dy)| {
                         (
                             i32::from(dx) + glyphs[b].x_off,
@@ -1235,15 +1243,15 @@ fn base_anchor_delta(
 /// glyph advances down by its vertical advance and is drawn relative
 /// to its vertical origin (`vmtx` / `VORG`; ISO/IEC 14496-22 §5.7.9,
 /// §5.4.5), which sits at the middle of the horizontal advance.
-fn make_vertical(font: &Font<'_>, glyphs: &mut [RunGlyph]) {
+fn make_vertical(font: &Font<'_>, plan: &LayoutPlan, glyphs: &mut [RunGlyph]) {
     let em = i32::from(font.units_per_em());
     let ascent = i32::from(font.ascent());
-    let varies = instance_varies(font);
+    let varies = plan.instance_varies(font);
     for g in glyphs {
         if g.hidden() {
             continue;
         }
-        let h_adv = advance_at_instance(font, varies, g.gid);
+        let h_adv = advance_at_instance(font, plan, varies, g.gid);
         let v_adv = font
             .glyph_advance_height(g.gid)
             .map(i32::from)
