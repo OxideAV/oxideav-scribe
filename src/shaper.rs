@@ -40,34 +40,36 @@ use crate::face_chain::FaceChain;
 use crate::shaping::plan::LayoutPlan;
 use oxideav_core::{Group, Node, Transform2D};
 
-/// Compute the producer-side `Group::cache_key` for one positioned
-/// glyph. The hash inputs cover every dimension that can change the
-/// rasterised glyph bitmap **before** placement (the per-glyph
-/// `Transform2D` carries the placement and is mixed in by the
-/// downstream rasterizer's composite key).
-///
-/// Inputs:
-/// - `face_stable_id` — `Face::stable_id()` (content-derived; stable
-///   across program runs).
-/// - `glyph_id` — the gid emitted by the shaper.
-/// - `size_q8` — `(size_px * 256.0).round() as u32`, matching the
-///   raster glyph cache's size quantisation (see [`crate::cache`]).
-/// - `style_bits` — opaque producer-side style flags (italic shear /
-///   bold dilation / fill colour). Pass `0` for the default
-///   `shape_to_paths` output (upright, regular, default black fill).
-fn glyph_cache_key(face_stable_id: u64, glyph_id: u16, size_q8: u32, style_bits: u64) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    // A short version tag lets us evolve the layout without colliding
-    // against historical cache entries (consumers persisting the
-    // composite key across processes shouldn't be common, but this is
-    // cheap insurance).
-    b"oxideav-scribe.glyph_cache_key.v1".hash(&mut h);
-    face_stable_id.hash(&mut h);
-    glyph_id.hash(&mut h);
-    size_q8.hash(&mut h);
-    style_bits.hash(&mut h);
-    h.finish()
+/// One drawn glyph of [`Shaper::shape_to_nodes`]: a shared,
+/// position-free node and where to put it.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PlacedGlyph {
+    /// Index into the face chain of the face the glyph comes from.
+    pub face_idx: usize,
+    /// The glyph id in that face.
+    pub glyph_id: u16,
+    /// Byte offset, in the shaped string, of the grapheme cluster the
+    /// glyph belongs to.
+    pub cluster: u32,
+    /// The glyph at its pen origin (Y down, pixels at the shaped
+    /// size), shared with every other occurrence of the same glyph.
+    pub node: std::sync::Arc<Node>,
+    /// [`Face::glyph_cache_key`] of the glyph at the shaped size.
+    pub cache_key: u64,
+    /// Horizontal pen position of the glyph's origin, in pixels from
+    /// the start of the run.
+    pub x: f32,
+    /// Vertical offset of the glyph's origin from the baseline, in
+    /// pixels (Y down).
+    pub y: f32,
+}
+
+impl PlacedGlyph {
+    /// The translation that places [`PlacedGlyph::node`].
+    pub fn transform(&self) -> Transform2D {
+        Transform2D::translate(self.x, self.y)
+    }
 }
 
 /// A single shaped glyph with its position relative to the run's pen
@@ -332,8 +334,9 @@ impl Shaper {
     /// **Cache identity (round 8 / #357).** Each emitted glyph is
     /// wrapped in a [`Group`] carrying a deterministic
     /// [`Group::cache_key`] computed from
-    /// `(face_stable_id, glyph_id, size_q8)` (see [`glyph_cache_key`]).
-    /// The downstream [`oxideav-raster`] renderer combines that key
+    /// `(face_stable_id, glyph_id, size_q8, variation instance)` (see
+    /// [`Face::glyph_cache_key`]).
+    /// The downstream `oxideav-raster` renderer combines that key
     /// with the per-glyph `Transform2D` to memoise the rasterised
     /// glyph, so the same glyph rendered at the same effective
     /// resolution reuses its bitmap across calls (and across renderer
@@ -358,9 +361,6 @@ impl Shaper {
         // Pen advances along X; the baseline is at y = 0 (caller can
         // translate the whole run via a wrapping Group if needed).
         let mut pen_x = 0.0_f32;
-        // Match the raster glyph-cache size quantisation (cache::GlyphKey
-        // uses the same `(size_px * 256.0).round() as u32` formula).
-        let size_q8 = (size_px * 256.0).round().max(0.0) as u32;
         for g in &glyphs {
             let face_idx = g.face_idx as usize;
             let face = face_chain.face(g.face_idx);
@@ -384,13 +384,60 @@ impl Shaper {
             // default fill from `Face::glyph_node`; `render_text_styled`
             // (which adds shear / bold) goes through a separate
             // rasterised path and doesn't share this cache key.
-            let cache_key = glyph_cache_key(face.stable_id(), g.glyph_id, size_q8, 0);
+            let cache_key = face.glyph_cache_key(g.glyph_id, size_px);
             let group_node = Node::Group(Group {
                 cache_key: Some(cache_key),
                 children: vec![node],
                 ..Group::default()
             });
             out.push((face_idx, group_node, Transform2D::translate(target_x, ty)));
+        }
+        out
+    }
+
+    /// Shape a text run and return each drawn glyph as a **shared**
+    /// node plus where it goes — [`Shaper::shape_to_paths`] without
+    /// the per-glyph copies.
+    ///
+    /// Each [`PlacedGlyph`] carries the `Arc<Node>` of
+    /// [`Face::glyph_node_shared`] (one allocation per distinct
+    /// *(face, glyph, instance, size)*, however often the glyph
+    /// occurs and however many times the text is shaped), the glyph's
+    /// [`Face::glyph_cache_key`], and its pen position as plain
+    /// numbers: the node itself is at the pen origin and knows nothing
+    /// of where it is drawn. A renderer keeps a glyph bitmap under
+    /// `cache_key` (plus its own quantised fractional offset, if it
+    /// renders at sub-pixel positions) and blits it at `(x, y)`.
+    ///
+    /// Glyphs with nothing to draw (white space, empty outlines) are
+    /// left out; the pen still advances over them. Empty text and a
+    /// non-positive or non-finite `size_px` give an empty list.
+    pub fn shape_to_nodes(face_chain: &FaceChain, text: &str, size_px: f32) -> Vec<PlacedGlyph> {
+        if text.is_empty() || size_px <= 0.0 || !size_px.is_finite() {
+            return Vec::new();
+        }
+        let glyphs = match face_chain.shape(text, size_px) {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        let mut out = Vec::with_capacity(glyphs.len());
+        let mut pen_x = 0.0_f32;
+        for g in &glyphs {
+            let x = pen_x + g.x_offset;
+            pen_x += g.x_advance;
+            let face = face_chain.face(g.face_idx);
+            let Some(node) = face.glyph_node_shared(g.glyph_id, size_px) else {
+                continue;
+            };
+            out.push(PlacedGlyph {
+                face_idx: g.face_idx as usize,
+                glyph_id: g.glyph_id,
+                cluster: g.cluster,
+                node,
+                cache_key: face.glyph_cache_key(g.glyph_id, size_px),
+                x,
+                y: g.y_offset,
+            });
         }
         out
     }

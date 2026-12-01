@@ -12,6 +12,14 @@
 //! font's joining-form lookups) and glyph records gained `cluster`
 //! and `y_advance`: they now pin that engine's output, cached and
 //! uncached, default and variation instance alike.
+//!
+//! The two digests that cover `shape_to_paths` at a non-default
+//! variation instance ("Inter wght=700 shaping", "Inter builder
+//! sequence") were taken once more when each glyph group's
+//! `cache_key` gained the variation instance (it used to be the same
+//! for every instance of a face, so a bitmap cache keyed by it handed
+//! out the wrong weight). With the instance left out of the key the
+//! earlier pins still matched: nothing but the keys changed.
 
 use oxideav_scribe::{Face, FaceChain, OutlineCache, Shaper};
 use std::sync::Arc;
@@ -191,7 +199,7 @@ fn shaping_results_are_identical() {
     check(
         "Inter wght=700 shaping",
         shaping_digest(bold),
-        0xaaab_693c_b99c_9bca,
+        0x083f_daae_9933_0c07,
     );
     check(
         "SourceSans3 shaping",
@@ -209,7 +217,7 @@ fn builder_installed_instance_matches_and_restores() {
     h.feed(&bold.shape_to_paths(&mut chain, LATIN, 24.0));
     h.feed(&bold.shape(&mut chain, LATIN, 24.0).ok());
     h.feed(&Shaper::shape_to_paths(&chain, LATIN, 24.0));
-    check("Inter builder sequence", h.0, 0x9319_d99f_7907_2351);
+    check("Inter builder sequence", h.0, 0xaa95_c1e7_1464_178b);
 }
 
 #[test]
@@ -324,6 +332,6 @@ fn outline_cache_reproduces_the_pinned_digests() {
     check(
         "Inter wght=700 shaping (cache)",
         shaping_digest(bold),
-        0xaaab_693c_b99c_9bca,
+        0x083f_daae_9933_0c07,
     );
 }

@@ -57,11 +57,23 @@ fn median_ns(mut f: impl FnMut(), batches: usize, iters: usize) -> f64 {
     samples[samples.len() / 2]
 }
 
-fn report(filter: &Option<String>, name: &str, units: usize, unit: &str, f: impl FnMut()) {
+fn report(filter: &Option<String>, name: &str, units: usize, unit: &str, mut f: impl FnMut()) {
     if let Some(s) = filter
         && !name.contains(s.as_str())
     {
         return;
+    }
+    // Profiling aid: `OXIDEAV_SCRIBE_BENCH_SPIN_SECS=5` keeps each
+    // selected case running for that long so a sampling profiler can
+    // attach to it.
+    if let Some(secs) = std::env::var("OXIDEAV_SCRIBE_BENCH_SPIN_SECS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+    {
+        let t = Instant::now();
+        while t.elapsed().as_secs_f64() < secs {
+            f();
+        }
     }
     let ns = median_ns(f, 9, 5);
     println!(

@@ -189,7 +189,7 @@ pub use post::{PostTable, STANDARD_MAC_GLYPH_NAMES, standard_mac_glyph_name};
 pub use script::{
     ScriptRun, ot_script_tag, ot_script_tags, resolve_scripts, script_runs, script_runs_str,
 };
-pub use shaper::{PositionedGlyph, ShapeOptions, Shaper, ShaperBuilder};
+pub use shaper::{PlacedGlyph, PositionedGlyph, ShapeOptions, Shaper, ShaperBuilder};
 pub use shaping::{
     BENGALI_RULES, BURMESE_RULES, ClusterCategory, ClusterFlags, DEVANAGARI_RULES, GUJARATI_RULES,
     GURMUKHI_RULES, IndicCategory, JoiningClass, JoiningForm, KANNADA_RULES, KHMER_RULES,

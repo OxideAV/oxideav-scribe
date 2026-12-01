@@ -268,7 +268,7 @@ pub fn shape_text_with_font(font: &Font<'_>, text: &str, features: &[[u8; 4]]) -
 ///
 /// Mirrors the auto-probe script-tag resolution of
 /// [`shape_text_with_font`] — every feature tag is resolved against
-/// the broadened priority list ([`script_tag_probe_list`]). Use
+/// the broadened priority list (`script_tag_probe_list`). Use
 /// [`shape_text_with_script_and_alternates_with_font`] for the
 /// deterministic-resolution mirror.
 pub fn shape_text_with_alternates_with_font(
@@ -367,7 +367,7 @@ pub fn shape_text_with_script_and_alternates_with_font(
 
 /// Round 362 — shape `text` against `font` with the caller-specified
 /// GSUB feature tags applied **and then positioned** through the full
-/// GPOS pass, returning [`PositionedGlyph`]s rather than bare glyph IDs.
+/// GPOS pass, returning [`crate::PositionedGlyph`]s rather than bare glyph IDs.
 ///
 /// Where [`shape_text_with_font`] stops after GSUB substitution and
 /// hands back the post-substitution glyph IDs, this entry point bridges

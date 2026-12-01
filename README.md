@@ -62,15 +62,26 @@ let rgba: oxideav_core::VideoFrame = Renderer::new(400, 80).render(&frame);
   `post` / `MVAR` / `HVAR` / `VVAR` / `STAT` / `name` snapshots are
   parsed on first use and kept. `Face` and `FaceChain` are
   `Send + Sync`.
-- **Outline cache (optional)** — attach a shared, bounded
-  `OutlineCache` with `Face::set_outline_cache` /
-  `FaceChain::set_outline_cache` and each *(face, glyph id, variation
+- **Outline cache** — every face is attached to a bounded
+  `OutlineCache` (one process-wide cache of 4 MiB unless the caller
+  attaches its own, or none, with `Face::set_outline_cache` /
+  `FaceChain::set_outline_cache`). Each *(face, glyph id, variation
   instance)* is decoded once; drawing it again at any size or position
   scales the kept font-unit path. `Face::glyph_path_shared` hands out
   the cached `Arc<Path>` without copying. The same cache keeps decoded
   colour-bitmap strikes, so an emoji's PNG is inflated once and only
-  resampled per draw. Off by default; output is identical with and
-  without it. See [Performance](#performance).
+  resampled per draw. Output is identical with and without a cache.
+  See [Performance](#performance).
+- **Shared, position-free glyph nodes** —
+  `Face::glyph_node_shared(gid, size_px)` returns the node of
+  `glyph_node` as an `Arc<Node>` kept per *(face, glyph id, variation
+  instance, size)*: a repeat call is a lookup and hands out the same
+  allocation. The node sits at the glyph's pen origin and knows nothing
+  of where it is drawn, so one node serves every occurrence of the
+  glyph; `Face::glyph_cache_key(gid, size_px)` is its 64-bit name
+  (face content, glyph, size, variation instance — not position) for a
+  renderer's bitmap cache. `Shaper::shape_to_nodes` returns a whole run
+  that way: `PlacedGlyph { node, cache_key, x, y, cluster, .. }`.
 - **PostScript glyph names** — `Face::glyph_name(gid)` (and the lower
   level `Face::post()` / `crate::post::PostTable`) resolve a glyph ID to
   its `post`-table PostScript name. The 258 standard Macintosh names are
@@ -82,7 +93,10 @@ let rgba: oxideav_core::VideoFrame = Renderer::new(400, 80).render(&frame);
   `(face_idx, Node, Transform2D)` per visible glyph. Each node is
   wrapped in an `oxideav_core::Group { cache_key: Some(_), .. }` so the
   downstream rasterizer's bitmap cache memoises the rendered glyph
-  across renders, frames, and renderer instances.
+  across renders, frames, and renderer instances; the key names the
+  glyph (including its variation instance), never its position.
+  `Shaper::shape_to_nodes` is the same run without the per-glyph
+  copies.
 - **Italic synthesis** — `style.italic` synthesises a 12° forward shear
   when the face is upright; falls back to the font's own slant when one
   is present. Bold synthesis is deferred to consumer code (or a real
@@ -568,9 +582,13 @@ Where the time went and what removed it:
 
 ### The outline cache
 
-`OutlineCache::new(budget_bytes)` (or `OutlineCache::default()`, 4 MiB)
-is a thread-safe memo of font-unit outlines shared by any number of
-faces:
+`OutlineCache` is a thread-safe, byte-budgeted memo of font-unit
+outlines, decoded colour strikes and finished nodes, shared by any
+number of faces. Every face starts on the process-wide one
+(`OutlineCache::process_default()`, 4 MiB for all faces together;
+`set_budget_bytes(n)` resizes it, `0` turns it off). A cache of your
+own — `OutlineCache::new(budget_bytes)` — scopes or sizes it
+differently, and `set_outline_cache(None)` keeps nothing:
 
 ```rust
 use oxideav_scribe::{Face, FaceChain, OutlineCache};
@@ -591,6 +609,9 @@ println!("{:?}", cache.stats()); // hits, misses, entries, bytes
   another instance's outline, and changing a face's variation
   coordinates needs no flush: the new instance misses, the old one's
   entries are found again if the face returns to it.
+- **Nodes** — `glyph_node_shared` / `shape_to_nodes` keep the finished
+  node under face id, glyph id, variation instance and the exact bit
+  pattern of the pixel size.
 - **Colour strikes** — the decoded native-size RGBA of a colour-bitmap
   glyph is kept under the same budget, keyed by face id, glyph id and
   the position of the strike's embedded image in the font file;
@@ -635,8 +656,10 @@ println!("{:?}", cache.stats()); // hits, misses, entries, bytes
 `tests/fixtures/` holds `DejaVuSans.ttf`, `DejaVuSansMono.ttf` and
 `DejaVuSansMono-Oblique.ttf` (Bitstream Vera license),
 `SourceSans3-Regular.otf` (SIL OFL), `InterVariable.ttf` (SIL OFL —
-see `INTER-OFL-LICENSE.txt`) and `NotoSansArabic-Regular.ttf` (SIL OFL
-— see `NOTO-ARABIC-OFL-LICENSE.txt`), plus the shaping expectations in
+see `INTER-OFL-LICENSE.txt`), `NotoSansArabic-Regular.ttf` (SIL OFL
+— see `NOTO-ARABIC-OFL-LICENSE.txt`) and `test_glyphs-glyf_colr_1.ttf`
+(a paint-graph colour test font, Apache-2.0 — see
+`COLOR-FONTS-APACHE-LICENSE.txt`), plus the shaping expectations in
 `shaping/expected.tsv` (provenance: the `hb-shape` tool run on those
 fonts). Network-gated emoji / CJK fixtures fetch on demand; see
 `tests/font_fixtures/` and run with `OXIDEAV_NETWORK_TESTS=1`.

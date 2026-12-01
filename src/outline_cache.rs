@@ -15,11 +15,20 @@
 //! drawn. The cache keeps decoded strikes next to the outlines, under
 //! the same byte budget.
 //!
-//! [`OutlineCache`] is that memo. It is **off by default**: a
-//! [`crate::Face`] only consults a cache the caller attached with
-//! [`crate::Face::set_outline_cache`] (or
-//! [`crate::FaceChain::set_outline_cache`]). One cache may be shared
-//! by any number of faces and chains.
+//! Finished nodes — the outline scaled to a pixel size, a resampled
+//! colour strike, a layered or paint-graph colour glyph — are kept
+//! too, per *(face, glyph id, variation instance, size)*, for callers
+//! that take them shared ([`crate::Face::glyph_node_shared`],
+//! [`crate::Shaper::shape_to_nodes`]). A node carries no position, so
+//! one entry serves every occurrence of the glyph.
+//!
+//! [`OutlineCache`] is that memo. Every [`crate::Face`] starts
+//! attached to one process-wide cache,
+//! [`OutlineCache::process_default`]; give a face (or a whole
+//! [`crate::FaceChain`]) another with
+//! [`crate::Face::set_outline_cache`] /
+//! [`crate::FaceChain::set_outline_cache`], or `None` to keep nothing.
+//! One cache may be shared by any number of faces and chains.
 //!
 //! ## Keys — why a hit is always the right glyph
 //!
@@ -33,6 +42,8 @@
 //!   patterns of the installed user-space coordinates (absent for the
 //!   default instance). The whole vector is compared on every lookup;
 //!   there is no lossy digest that two instances could share;
+//! * for a finished node, the instance as above and the exact bit
+//!   pattern of the pixel size;
 //! * for a decoded colour strike, the position and length of the
 //!   strike's embedded image inside the font file — the identity of
 //!   the very bytes that were decoded (colour bitmaps do not vary with
@@ -47,7 +58,9 @@
 //!
 //! The cache is bounded by a byte budget
 //! ([`OutlineCache::new`]; [`DEFAULT_BUDGET_BYTES`] for
-//! [`OutlineCache::default`]). Each entry is charged for its path
+//! [`OutlineCache::default`] and the process-wide one;
+//! [`OutlineCache::set_budget_bytes`] changes it later). Each entry is
+//! charged for its path
 //! commands (or its RGBA bytes — a 136 × 128 strike is about 70 KiB)
 //! plus a fixed bookkeeping allowance. Entries live in two
 //! generations, each capped at half the budget: new entries (and
@@ -70,10 +83,10 @@
 //! (and store identical results) rather than one blocking the other.
 
 use crate::color_glyph::ColorGlyphBitmap;
-use oxideav_core::{Path, PathCommand};
+use oxideav_core::{Node, Path, PathCommand};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Byte budget of [`OutlineCache::default`]: 4 MiB — room for a few
 /// thousand typical Latin outlines or several hundred dense CJK ones.
@@ -98,6 +111,12 @@ impl InstanceKey {
             Self(Some(coords.iter().map(|c| c.to_bits()).collect()))
         }
     }
+
+    /// The coordinate bit patterns, or `None` for the default
+    /// instance.
+    pub(crate) fn bits(&self) -> Option<&[u32]> {
+        self.0.as_deref()
+    }
 }
 
 /// Which per-glyph resource an entry holds.
@@ -108,6 +127,9 @@ enum Resource {
     /// The decoded colour strike whose embedded image occupies this
     /// `(offset, length)` of the font file.
     Strike(usize, usize),
+    /// The render-ready node at a variation instance and a size (the
+    /// bit pattern of the pixel size).
+    Node(InstanceKey, u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -124,6 +146,32 @@ struct Key {
 enum Kept {
     Outline(Option<Arc<Path>>),
     Strike(Option<Arc<ColorGlyphBitmap>>),
+    Node(Option<Arc<Node>>),
+}
+
+/// Bytes a node's geometry and pixels occupy (what the cache charges
+/// for it, next to the fixed per-entry allowance).
+fn node_payload_bytes(node: &Node) -> usize {
+    let own = std::mem::size_of::<Node>();
+    match node {
+        Node::Path(p) => own + p.path.commands.len() * std::mem::size_of::<PathCommand>(),
+        Node::Group(g) => {
+            own + g
+                .clip
+                .as_ref()
+                .map_or(0, |c| c.commands.len() * std::mem::size_of::<PathCommand>())
+                + g.children.iter().map(node_payload_bytes).sum::<usize>()
+        }
+        Node::Image(image) => {
+            own + image
+                .frame
+                .planes
+                .iter()
+                .map(|p| p.data.len())
+                .sum::<usize>()
+        }
+        _ => own,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -132,10 +180,66 @@ struct Slot {
     cost: usize,
 }
 
+/// Hasher for the cache's own keys: a multiply-and-fold over the
+/// written words. The keys are small, come from this crate (a face
+/// counter, a glyph id, coordinate and size bit patterns) and are
+/// compared in full on a hit, so the keyed, flood-resistant default
+/// hasher buys nothing here and costs most of a lookup.
+#[derive(Debug, Default, Clone, Copy)]
+struct KeyHasher(u64);
+
+impl KeyHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        // An odd 64-bit multiplier (the golden-ratio fraction) spreads
+        // every input bit over the high half; the rotation brings the
+        // well-mixed bits down for the next word.
+        self.0 = (self.0.rotate_left(26) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+impl std::hash::Hasher for KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        // The table indexes with the low bits: fold the high half in.
+        self.0 ^ (self.0 >> 32)
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.mix(u64::from_le_bytes(word));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.mix(u64::from(v));
+    }
+    #[inline]
+    fn write_u16(&mut self, v: u16) {
+        self.mix(u64::from(v));
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.mix(u64::from(v));
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.mix(v);
+    }
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.mix(v as u64);
+    }
+}
+
+type KeyMap = HashMap<Key, Slot, std::hash::BuildHasherDefault<KeyHasher>>;
+
 #[derive(Debug, Default)]
 struct Generations {
-    young: HashMap<Key, Slot>,
-    old: HashMap<Key, Slot>,
+    young: KeyMap,
+    old: KeyMap,
     young_bytes: usize,
     old_bytes: usize,
 }
@@ -194,7 +298,7 @@ pub struct OutlineCacheStats {
 #[derive(Debug)]
 pub struct OutlineCache {
     generations: Mutex<Generations>,
-    half_budget: usize,
+    half_budget: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -212,16 +316,52 @@ impl OutlineCache {
     pub fn new(budget_bytes: usize) -> Self {
         Self {
             generations: Mutex::new(Generations::default()),
-            half_budget: budget_bytes / 2,
+            half_budget: AtomicUsize::new(budget_bytes / 2),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
     }
 
-    /// The byte budget this cache was built with (rounded down to an
-    /// even number).
+    /// The cache every [`crate::Face`] is attached to when it is
+    /// built: one process-wide cache of [`DEFAULT_BUDGET_BYTES`], so
+    /// drawing the same glyphs again decodes nothing without the
+    /// caller setting anything up, and the memory all faces together
+    /// can hold this way is bounded.
+    ///
+    /// Size it with [`OutlineCache::set_budget_bytes`] (`0` turns it
+    /// off for every face that still uses it), empty it with
+    /// [`OutlineCache::clear`], or give a face its own cache — or
+    /// none — with [`crate::Face::set_outline_cache`].
+    pub fn process_default() -> &'static Arc<OutlineCache> {
+        static SHARED: OnceLock<Arc<OutlineCache>> = OnceLock::new();
+        SHARED.get_or_init(|| Arc::new(OutlineCache::default()))
+    }
+
+    /// The current byte budget (rounded down to an even number).
     pub fn budget_bytes(&self) -> usize {
-        self.half_budget * 2
+        self.half() * 2
+    }
+
+    /// Change the byte budget. Shrinking it below what is held drops
+    /// entries at once (the older generation first, then everything),
+    /// so the charged total is within the new budget on return. A
+    /// budget of `0` retains nothing.
+    pub fn set_budget_bytes(&self, budget_bytes: usize) {
+        let half = budget_bytes / 2;
+        let mut g = self.lock();
+        self.half_budget.store(half, Ordering::Relaxed);
+        if g.old_bytes > half || g.young_bytes + g.old_bytes > half * 2 {
+            g.old = KeyMap::default();
+            g.old_bytes = 0;
+        }
+        if g.young_bytes > half {
+            g.young = KeyMap::default();
+            g.young_bytes = 0;
+        }
+    }
+
+    fn half(&self) -> usize {
+        self.half_budget.load(Ordering::Relaxed)
     }
 
     /// Hit / miss counters and current occupancy.
@@ -277,7 +417,7 @@ impl OutlineCache {
             let slot = g.old.remove(key)?;
             g.old_bytes -= slot.cost;
             let kept = slot.kept.clone();
-            g.admit(key.clone(), slot, self.half_budget);
+            g.admit(key.clone(), slot, self.half());
             kept
         };
         self.hits.fetch_add(1, Ordering::Relaxed);
@@ -289,7 +429,11 @@ impl OutlineCache {
             kept,
             cost: ENTRY_OVERHEAD_BYTES + payload_bytes,
         };
-        self.lock().admit(key, slot, self.half_budget);
+        let mut g = self.lock();
+        // Read under the lock, so a concurrent `set_budget_bytes`
+        // cannot be overshot.
+        let half = self.half();
+        g.admit(key, slot, half);
     }
 
     /// The outline of `(face, glyph, instance)`, decoding it with
@@ -342,6 +486,32 @@ impl OutlineCache {
         let bytes = strike.as_ref().map_or(0, |s| s.bitmap.data.len());
         self.store(key, Kept::Strike(strike.clone()), bytes);
         strike
+    }
+
+    /// The render-ready node of `(face, glyph, instance)` at the pixel
+    /// size whose bit pattern is `size_bits`, building it with `build`
+    /// on a miss (outside the lock).
+    pub(crate) fn get_or_build_node(
+        &self,
+        face: u64,
+        glyph: u16,
+        instance: &InstanceKey,
+        size_bits: u32,
+        build: impl FnOnce() -> Option<Node>,
+    ) -> Option<Arc<Node>> {
+        let key = Key {
+            face,
+            glyph,
+            resource: Resource::Node(instance.clone(), size_bits),
+        };
+        if let Some(Kept::Node(node)) = self.lookup(&key) {
+            return node;
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let node = build().map(Arc::new);
+        let bytes = node.as_deref().map_or(0, node_payload_bytes);
+        self.store(key, Kept::Node(node.clone()), bytes);
+        node
     }
 }
 

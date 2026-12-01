@@ -29,7 +29,7 @@
 //!   TT-flavour ones.
 //!
 //! All tables are parsed from raw font bytes obtained via
-//! [`Face::with_font`] / [`Face::with_otf_font`] (both expose
+//! [`crate::Face::with_font`] / [`crate::Face::with_otf_font`] (both expose
 //! `Font::bytes()` on the inner parser). We deliberately avoid adding
 //! new parsers to `oxideav-ttf` / `oxideav-otf` so this round can ship
 //! independently of the producer crates' release cadence (per the

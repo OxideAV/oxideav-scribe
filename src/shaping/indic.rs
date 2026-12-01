@@ -835,7 +835,7 @@ pub fn khmer_category(ch: char) -> IndicCategory {
 ///   SARA AI MAIMUAN (U+0E43), SARA AI MAIMALAI (U+0E44) appear
 ///   BEFORE their consonant in storage / keyboard order — Thai is the
 ///   one Indic-family script where this is the case. For consistency
-///   with the rest of the [`shaping::indic`] machinery (which expects
+///   with the rest of the [`crate::shaping::indic`] machinery (which expects
 ///   pre-base matras to follow their base in storage order and reorder
 ///   to the front for display), we classify these as `Vowel` rather
 ///   than `PreBaseMatra` — the cluster boundary detector then starts a

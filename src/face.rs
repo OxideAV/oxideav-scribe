@@ -20,9 +20,8 @@
 //! TTF and OTF cohabit through a [`FaceKind`] tag. The TTF path
 //! returns quadratic-Bezier outlines (`oxideav_ttf::TtOutline`); the
 //! OTF path returns cubic-Bezier outlines (`oxideav_otf::CubicOutline`).
-//! Higher-level rasterisation code can dispatch via
-//! [`Face::flatten_outline`] which converts whichever native form
-//! the face holds into the unified `FlatOutline` polyline.
+//! [`Face::glyph_path`] converts whichever native form the face holds
+//! into the one `oxideav_core::Path` vocabulary.
 
 use crate::Error;
 use crate::outline_cache::{InstanceKey, OutlineCache};
@@ -104,6 +103,9 @@ pub struct Face {
     id: u64,
     /// Content-derived identity, computed once (see [`Face::stable_id`]).
     stable_id: u64,
+    /// Hasher state of [`Face::glyph_cache_key`] after its per-face
+    /// inputs, so a key costs only its per-glyph words.
+    key_seed: std::hash::DefaultHasher,
     kind: FaceKind,
     units_per_em: u16,
     ascent: i16,
@@ -161,6 +163,19 @@ fn compute_stable_id(bytes: &[u8], kind: FaceKind, subfont_index: Option<u32>) -
     h.finish()
 }
 
+/// [`Face::glyph_cache_key`]'s hasher after the inputs that are the
+/// same for every glyph of a face: the layout version tag and the
+/// face's stable id.
+fn cache_key_seed(stable_id: u64) -> std::hash::DefaultHasher {
+    use std::hash::{DefaultHasher, Hash};
+    let mut h = DefaultHasher::new();
+    // A version tag, so the layout can evolve without colliding with
+    // keys a consumer persisted.
+    b"oxideav-scribe.glyph_cache_key.v1".hash(&mut h);
+    stable_id.hash(&mut h);
+    h
+}
+
 /// Byte offset of collection member `index`'s sfnt header, or `0` when
 /// the buffer is not a collection or the index is out of range.
 fn collection_member_offset(bytes: &[u8], index: Option<u32>) -> usize {
@@ -216,8 +231,10 @@ impl Face {
                 f.variation_coords().to_vec(),
             )
         };
+        let stable_id = compute_stable_id(font.bytes(), FaceKind::Ttf, subfont_index);
         Ok(Self {
-            stable_id: compute_stable_id(font.bytes(), FaceKind::Ttf, subfont_index),
+            stable_id,
+            key_seed: cache_key_seed(stable_id),
             subfont_offset: collection_member_offset(font.bytes(), subfont_index),
             font,
             id: next_face_id(),
@@ -236,14 +253,13 @@ impl Face {
             instance: InstanceKey::default(),
             tables: LazyTables::default(),
             plan: LayoutPlan::new(),
-            outline_cache: None,
+            outline_cache: Some(OutlineCache::process_default().clone()),
         })
     }
 
     /// Parse an OTF (OpenType-CFF) font from owned bytes. Returns
     /// a `Face` whose [`Face::kind`] is [`FaceKind::Otf`] and whose
-    /// outlines come back as cubic Beziers via the cubic flattener
-    /// in [`crate::outline`].
+    /// outlines come back as cubic Beziers.
     pub fn from_otf_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
         let font = ParsedFont::new_otf(bytes)?;
         let (units_per_em, ascent, descent, line_gap, family) = {
@@ -256,8 +272,10 @@ impl Face {
                 f.family_name().map(|s| s.to_string()),
             )
         };
+        let stable_id = compute_stable_id(font.bytes(), FaceKind::Otf, None);
         Ok(Self {
-            stable_id: compute_stable_id(font.bytes(), FaceKind::Otf, None),
+            stable_id,
+            key_seed: cache_key_seed(stable_id),
             subfont_offset: 0,
             font,
             id: next_face_id(),
@@ -287,7 +305,7 @@ impl Face {
             instance: InstanceKey::default(),
             tables: LazyTables::default(),
             plan: LayoutPlan::new(),
-            outline_cache: None,
+            outline_cache: Some(OutlineCache::process_default().clone()),
         })
     }
 
@@ -1574,15 +1592,19 @@ impl Face {
         }
     }
 
-    /// Attach (or, with `None`, detach) a shared [`OutlineCache`].
-    /// While one is attached, [`Face::glyph_path`],
-    /// [`Face::glyph_path_shared`] and the outline branch of
-    /// [`Face::glyph_node`] decode each *(glyph, variation instance)*
-    /// once and reuse the font-unit path at every size and position.
-    /// Output is identical with and without a cache.
+    /// Attach (or, with `None`, detach) an [`OutlineCache`]. While
+    /// one is attached, [`Face::glyph_path`],
+    /// [`Face::glyph_path_shared`] and [`Face::glyph_node`] decode
+    /// each *(glyph, variation instance)* once and reuse the font-unit
+    /// path at every size and position, and
+    /// [`Face::glyph_node_shared`] keeps finished nodes. Output is
+    /// identical with and without a cache.
     ///
-    /// No cache is attached by default. See [`crate::outline_cache`]
-    /// for the key, the memory bound and the threading rules.
+    /// A new face is attached to [`OutlineCache::process_default`], a
+    /// process-wide cache of bounded size. Pass a cache of your own to
+    /// size or scope it differently, or `None` to keep nothing. See
+    /// [`crate::outline_cache`] for the key, the memory bound and the
+    /// threading rules.
     pub fn set_outline_cache(&mut self, cache: Option<Arc<OutlineCache>>) {
         self.outline_cache = cache;
     }
@@ -1594,7 +1616,8 @@ impl Face {
         self
     }
 
-    /// The attached [`OutlineCache`], if any.
+    /// The attached [`OutlineCache`], if any (the process-wide
+    /// default unless the caller chose otherwise).
     pub fn outline_cache(&self) -> Option<&Arc<OutlineCache>> {
         self.outline_cache.as_ref()
     }
@@ -1674,7 +1697,80 @@ impl Face {
         if size_px <= 0.0 || !size_px.is_finite() {
             return None;
         }
+        // A colour-bitmap face resamples a strike per node: worth
+        // keeping the finished node. Outline nodes are built from the
+        // kept font-unit path, which costs what copying a kept node
+        // would.
+        if let Some(cache) = &self.outline_cache
+            && self.has_color_bitmaps()
+        {
+            return self
+                .cached_node(cache, glyph_id, size_px)
+                .map(|shared| Node::clone(&shared));
+        }
+        self.build_node(glyph_id, size_px)
+    }
 
+    /// [`Face::glyph_node`] behind an `Arc`: with an [`OutlineCache`]
+    /// attached (the default) the finished node is kept per *(glyph,
+    /// variation instance, size)* and every call hands out the same
+    /// allocation — no outline walk, no scaling, no bitmap resample,
+    /// no copy. Without a cache the node is built and wrapped.
+    ///
+    /// The node is the one [`Face::glyph_node`] returns: local origin
+    /// at the glyph's pen origin, Y down, pixels at `size_px`. The
+    /// position a glyph is drawn at is **not** part of it — place it
+    /// with a transform of your own — so one node serves every
+    /// occurrence of the glyph on a page. [`Face::glyph_cache_key`]
+    /// names it for a rasteriser's bitmap cache.
+    pub fn glyph_node_shared(&self, glyph_id: u16, size_px: f32) -> Option<Arc<Node>> {
+        if size_px <= 0.0 || !size_px.is_finite() {
+            return None;
+        }
+        match &self.outline_cache {
+            Some(cache) => self.cached_node(cache, glyph_id, size_px),
+            None => self.build_node(glyph_id, size_px).map(Arc::new),
+        }
+    }
+
+    /// A deterministic 64-bit name for "this face's glyph `glyph_id`
+    /// as drawn by [`Face::glyph_node`] at `size_px`": a digest of the
+    /// face's content-derived [`Face::stable_id`], the glyph id, the
+    /// size in 1/256 px and — when one is installed — the variation
+    /// instance. It is the value [`crate::Shaper::shape_to_paths`]
+    /// puts in each glyph group's `cache_key`, and what a caller
+    /// drawing glyph by glyph should key its own bitmap cache with.
+    ///
+    /// Position is deliberately not an input: the same glyph at two
+    /// pen positions has one key. A rasteriser that renders at
+    /// sub-pixel offsets combines the key with its own quantised
+    /// fractional offset.
+    pub fn glyph_cache_key(&self, glyph_id: u16, size_px: f32) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let size_q8 = (size_px * 256.0).round().max(0.0) as u32;
+        // Version tag and stable id are already in the seed.
+        let mut h = self.key_seed.clone();
+        glyph_id.hash(&mut h);
+        size_q8.hash(&mut h);
+        // Style bits (none: upright, regular, default fill).
+        0u64.hash(&mut h);
+        // The default instance hashes nothing more, so its keys are
+        // the ones earlier releases produced.
+        if let Some(bits) = self.instance.bits() {
+            bits.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn cached_node(&self, cache: &OutlineCache, glyph_id: u16, size_px: f32) -> Option<Arc<Node>> {
+        cache.get_or_build_node(self.id, glyph_id, &self.instance, size_px.to_bits(), || {
+            self.build_node(glyph_id, size_px)
+        })
+    }
+
+    /// Build the node [`Face::glyph_node`] documents (`size_px`
+    /// already validated).
+    fn build_node(&self, glyph_id: u16, size_px: f32) -> Option<Node> {
         // Bitmap dispatch first: a face that ships CBDT for this glyph
         // (typical for emoji codepoints) wins over any empty-outline
         // fallback. CBDT-only fonts have no outline at all so this

@@ -63,3 +63,11 @@ harness = false
 [[bench]]
 name = "shaping"
 harness = false
+
+# `cargo bench --bench frame` — a frame of text end to end (a text
+# field plus thirty buttons) cold and warm on TrueType, CFF, variable
+# and colour faces; a mixed-script page; one line of up to 100 000
+# characters; what the caches hold.
+[[bench]]
+name = "frame"
+harness = false
