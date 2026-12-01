@@ -1688,9 +1688,12 @@ impl Face {
     ///   layer first, coloured from the default palette with black
     ///   standing in for the text foreground colour. Use
     ///   [`Face::color_glyph_node`] to pick the palette and foreground.
-    ///   Version-1 paint graphs are not rendered: such a glyph is drawn
-    ///   from its version-0 layer stack when it has one, else as its
-    ///   plain outline.
+    /// - **Paint-graph colour glyph** (`COLR` version 1) → a
+    ///   `Node::Group` tree of filled paths, clips and transforms
+    ///   ([`Face::color_paint_node`]) when the graph uses only solid
+    ///   fills; a graph with gradients, skews or blend modes is drawn
+    ///   from the glyph's version-0 layer stack when it has one, else
+    ///   as its plain outline.
     ///
     /// Returns `None` for empty / non-rendering glyphs (e.g. SPACE).
     pub fn glyph_node(&self, glyph_id: u16, size_px: f32) -> Option<Node> {
@@ -1823,7 +1826,7 @@ impl Face {
         // layer, default palette, black where the font asks for the
         // text foreground colour. Faces without colour layers skip
         // this with one field check.
-        if self.has_color_layers()
+        if (self.has_color_layers() || self.has_color_paint_graphs())
             && let Some(node) = self.color_glyph_node(glyph_id, size_px, 0, [0, 0, 0, 255])
         {
             return Some(node);

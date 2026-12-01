@@ -16,10 +16,10 @@
 //! [`Face::glyph_node`] returns that node for colour glyphs (default
 //! palette, black foreground).
 //!
-//! Version-1 paint graphs (gradients, transforms, composites) are not
-//! rendered here: a glyph that has both a paint graph and a version-0
-//! layer stack is drawn from the layer stack; one that has only a
-//! paint graph is drawn as its plain outline.
+//! Version-1 paint graphs are built by [`crate::color_paint`]. A glyph
+//! whose graph it cannot draw (gradients, skews, blend modes) is drawn
+//! from its version-0 layer stack when it has one, else as its plain
+//! outline.
 
 use crate::color::Rgba;
 use crate::face::Face;
@@ -103,6 +103,11 @@ impl Face {
     /// `palette`; foreground layers are filled with `foreground`
     /// (straight-alpha RGBA).
     ///
+    /// A glyph the font defines as a version 1 paint graph is built
+    /// from that graph when this crate can draw it
+    /// ([`Face::color_paint_node`]); otherwise, and for version 0
+    /// glyphs, the node is the flat layer stack described here.
+    ///
     /// Returns `None` when `glyph_id` is not a colour base glyph, when
     /// none of its layers has an outline, or for a non-positive /
     /// non-finite `size_px` — the caller then draws the glyph as an
@@ -117,6 +122,11 @@ impl Face {
     ) -> Option<Node> {
         if size_px <= 0.0 || !size_px.is_finite() {
             return None;
+        }
+        // A version 1 definition of the glyph is preferred over a
+        // version 0 one (staged COLR reference, §2 notes).
+        if let Some(node) = self.color_paint_node(glyph_id, size_px, palette, foreground) {
+            return Some(node);
         }
         let layers = self.color_glyph_layers(glyph_id, palette);
         let children: Vec<Node> = layers

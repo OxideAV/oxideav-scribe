@@ -151,6 +151,7 @@ pub mod bidi;
 pub mod color;
 pub mod color_glyph;
 pub mod color_layers;
+pub mod color_paint;
 pub mod face;
 pub mod face_chain;
 pub mod layout;

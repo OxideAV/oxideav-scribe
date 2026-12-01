@@ -112,7 +112,23 @@ let rgba: oxideav_core::VideoFrame = Renderer::new(400, 80).render(&frame);
   `Face::color_glyph_node(gid, size_px, palette, foreground)` picks the
   palette and foreground; `Face::color_glyph_layers` /
   `has_color_layers` / `color_palette_count` expose the resolved layer
-  list. Version 1 paint graphs are not rendered (see Out of scope).
+  list.
+- **COLR version 1 paint graphs, solid fills** —
+  `Face::color_paint_node(gid, size_px, palette, foreground)` walks a
+  version 1 colour glyph's Paint tables and returns the equivalent node
+  tree: PaintColrLayers as a group (bottom layer first), PaintGlyph
+  over a solid as a filled path and over anything else as a group
+  clipped to the outline, PaintColrGlyph by reference, PaintTransform /
+  Translate / Scale / Rotate (around-centre and variable forms
+  included, resolved at the installed instance) as group transforms,
+  PaintComposite in its clear / source / destination / source-over
+  modes, and the glyph's ClipBox as an outer clip. The tree is in font
+  units under one group that scales to pixels and flips the Y axis.
+  `glyph_node` / `glyph_node_shared` / `color_glyph_node` use it ahead
+  of a version 0 layer stack. Gradients, skews and the other composite
+  modes are not drawn (see Out of scope): such a glyph, like one whose
+  graph is unbounded, cyclic or oversized, falls back to its version 0
+  layers or its plain outline.
 - **CBDT/CBLC colour bitmaps** — Noto Color Emoji and friends decode to
   `Node::Image` carrying a `VideoFrame`; resampling to the requested
   size happens in scribe (bilinear, straight-alpha).
@@ -636,10 +652,17 @@ println!("{:?}", cache.stats()); // hits, misses, entries, bytes
   [`oxideav-raster`](https://github.com/OxideAV/oxideav-raster).
 - **Bidi HL1..HL6 higher-level-protocol overrides** — the rule pipeline
   itself is complete; HL overrides remain caller responsibility.
-- **COLR version 1 paint graphs** — gradients, transforms and
-  composites are not rendered; a glyph with a paint graph is drawn from
-  its version 0 layer stack when the font also carries one, else as its
-  plain outline.
+- **COLR version 1 gradients, skews and blend modes** — a paint graph
+  that uses PaintLinearGradient / PaintRadialGradient /
+  PaintSweepGradient, PaintSkew, or PaintComposite in a mode other than
+  clear / source / destination / source-over is not drawn from the
+  graph: the glyph falls back to its version 0 layer stack when the
+  font also carries one, else to its plain outline. (In the paint-graph
+  test font, a conformance-style font built to exercise exactly these,
+  7 of 200 graphs are solid-only; 98 use sweep gradients, 51 a blend or
+  Porter-Duff mode, 28 linear and 14 radial gradients, 6 skews.) The
+  staged reference lists the gradient fields but not their geometry,
+  and the scene vocabulary has no compositing node.
 - **CFF2 variable charstrings** — the `blend` operator is not yet
   emitted (the INDEX walker is parsed for table metadata only).
 - **Apple Advanced Typography layout** (`morx` / `kerx`) — fonts that
