@@ -463,20 +463,26 @@ Emoji from the fixture cache) — runs that agree with the reference:
 | Script group (cases) | before | now |
 |----------------------|-------:|----:|
 | Latin, Cyrillic, Greek: ligatures, kerning (GPOS and `kern` table), precomposed / combining / stacked marks, marks on ligatures, ZWJ / ZWNJ, variation selectors, spaces, `smcp` `c2sc` `onum` `tnum` `frac` `sups` `zero` `dlig` `ss01` `case` `-liga` `-kern`, variation instances (134) | 61 | 133 |
-| Arabic: joining forms, non-joiners, lam-alef, marks, shadda stacks, marks on lam-alef, tatweel, ZWJ / ZWNJ, Persian / Urdu letters, digits, punctuation (90) | 29 | 89 |
+| Arabic: joining forms, non-joiners, lam-alef, marks, shadda stacks, marks on lam-alef, tatweel, ZWJ / ZWNJ, Persian / Urdu letters, digits, punctuation (90) | 29 | 90 |
 | Hebrew: letters, points, dagesh, final forms, presentation forms (24) | 18 | 24 |
-| Devanagari: pre-base matra, conjuncts, reph, rakar, half forms, matras, signs, explicit halant with ZWJ / ZWNJ (22) | 5 | 19 |
+| Devanagari: pre-base matra, conjuncts, reph, rakar, half forms, matras, signs, explicit halant with ZWJ / ZWNJ (22) | 5 | 22 |
 | Bengali: pre-base and split matras, conjuncts, reph, ya-phala (5) | 1 | 5 |
-| Kannada (3) | 0 | 2 |
-| Thai: tone marks, below vowels, SARA AM, leading vowels (12) | 4 | 7 |
+| Kannada (3) | 0 | 3 |
+| Thai: tone marks, below vowels, SARA AM, leading vowels (12) | 4 | 5 |
 | Hangul: syllables, conjoining jamo L+V, L+V+T, syllable + T (15) | 6 | 15 |
 | CJK: horizontal, kana, ideographic variation sequences, vertical with punctuation and Latin (12) | 0 | 12 |
 | Emoji: presentation selectors, skin tones, ZWJ sequences, flags, keycaps, tag sequences (8) | 6 | 8 |
-| **Total (325)** | **130** | **314** |
+| **Total (325)** | **130** | **317** |
 
-The 11 runs that differ are listed, with the reason, in
+The "now" column is with `oxideav-ttf` 0.1.10, the oldest parser
+release this crate builds against; the Noto Sans CJK and Noto Color
+Emoji runs (19, all agreeing) are carried over from the measurement
+with the previous parser release.
+
+The 8 runs that differ are listed, with the reason, in
 `KNOWN_DEVIATIONS` in the harness (a listed run that starts to agree
-fails the test, so the list cannot go stale):
+fails the test, as does an unlisted run that differs, so the list
+cannot go stale):
 
 - **Mark-to-mark before mark-to-base** (DejaVu Sans, two marks on one
   base): the font lists its `mkmk` lookup before its `mark` lookups;
@@ -488,14 +494,13 @@ fails the test, so the list cannot go stale):
   with the nikhahit reordered before a tone mark, and the selection of
   the legacy private-use glyph variants in fonts without Thai `GSUB`,
   are not specified in the staged documentation.
-- **Older Indic model** (3 runs, Arial Unicode MS): the matra and reph
-  conventions of fonts written for the pre-"2" script tags are not
-  specified beyond one sentence.
-- **Kannada vowel-sign ligature** (1 run): the font's `abvs` contextual
-  lookup is not applied by the font parser.
-- **Digits forced right-to-left** (1 run, SF Arabic): the reference
-  tool does no bidi analysis; real text puts digits in left-to-right
-  runs.
+- **Thai tone mark on an above-base vowel** (2 runs, Tahoma): the
+  font's `ccmp` swaps the tone mark for a variant glyph and its
+  mark-to-mark lookup lists that variant on the vowel sign. The lookup
+  is applied as the GPOS chapter describes, which puts the variant on
+  the vowel sign's attachment point; the reference tool leaves it at
+  the pen position, 131 units away. The staged documentation gives no
+  condition under which the lookup would not act.
 
 Fonts shaped by Apple Advanced Typography `morx` tables with no `GSUB`
 (Thonburi, Apple Color Emoji) are outside OpenType Layout and are
@@ -554,9 +559,9 @@ microseconds (see "A frame of text").
 every frame — a text field plus thirty labelled buttons, 652 glyphs —
 through each entry point, cold (a new face, nothing kept) and warm.
 Std-only timing, release, fastest of 15 batches on a shared build
-machine, against the released `oxideav-ttf` 0.1.9 / `oxideav-otf`
-0.1.6; "before" is the previous commit series (`edcaccb`) built the
-same way with the same bench.
+machine; "before" is the commit series before the caches (`edcaccb`,
+against `oxideav-ttf` 0.1.9), "now" the current sources against
+`oxideav-ttf` 0.1.10 / `oxideav-otf` 0.1.6.
 
 | case | before | now |
 |------|-------:|----:|
@@ -565,13 +570,13 @@ same way with the same bench.
 | `glyph_node` per glyph, Inter Variable `wght=700`, as constructed | 499 µs | 59 µs |
 | `glyph_node_shared` per glyph, DejaVu Sans | — | 11.6 µs — 18 ns/glyph |
 | same, first frame of a new face | — | 30 µs |
-| shape 31 labels, DejaVu Sans | 36 µs | 35 µs |
-| shape 31 labels, Inter Variable `wght=700` | 19 166 µs | 60 µs |
-| shape + `shape_to_paths`, DejaVu Sans, cache attached | 136 µs | 111 µs |
-| shape + `shape_to_nodes`, DejaVu Sans | — | 54 µs — 82 ns/glyph |
-| shape + `shape_to_paths`, Inter Variable `wght=700` | 19 452 µs | 153 µs |
-| shape + `shape_to_nodes`, Inter Variable `wght=700` | — | 87 µs |
-| same, first frame after the instance was installed | 19 116 µs | 3 024 µs |
+| shape 31 labels, DejaVu Sans | 36 µs | 25 µs |
+| shape 31 labels, Inter Variable `wght=700` | 19 166 µs | 26 µs |
+| shape + `shape_to_paths`, DejaVu Sans, cache attached | 136 µs | 80 µs |
+| shape + `shape_to_nodes`, DejaVu Sans | — | 51 µs — 78 ns/glyph |
+| shape + `shape_to_paths`, Inter Variable `wght=700` | 19 452 µs | 89 µs |
+| shape + `shape_to_nodes`, Inter Variable `wght=700` | — | 45 µs |
+| same, first frame after the instance was installed | 19 116 µs | 166 µs |
 | `glyph_node` per glyph, paint-graph colour font (600 glyphs), cache attached | 47 µs (outlines only) | 36 µs (graphs walked once) |
 | mixed-script page (Latin, Arabic, Hebrew, Greek, Cyrillic; 2 955 characters, 60 lines) through `layout_text`, repeated | 1 036 µs | 542 µs |
 | same, first layout on a new chain | 1 091 µs | 1 051 µs |
@@ -583,19 +588,24 @@ What changed:
 
 - **Variation instances.** Shaping at a non-default instance asked the
   font parser for the varied pair adjustment of every glyph pair, and
-  the parser reads the `GDEF` item variation store from the table on
-  every such call — 29 µs per pair. The face now keeps those values
-  (pair adjustments, mark anchors, single adjustments, advances) for
-  the installed instance, so each distinct pair is resolved once. The
-  first frame after a face or instance change still pays that 29 µs
-  for each of its ~100 distinct pairs: 3.0 of the 3.1 ms above. That
-  remainder is inside the font parser.
+  the parser read the `GDEF` item variation store from the table on
+  every such call — 29 µs per pair. Runs of the standard scripts now
+  come back from the parser's run engine already measured at the
+  installed instance (`oxideav-ttf` 0.1.10: `HVAR` advances, GPOS
+  values and anchors with their variation deltas), so nothing is added
+  on top and a frame at `wght=700` costs what one at the default
+  instance does. The first frame after a face or instance change went
+  from 3.0 ms (0.1.9, each of its ~100 distinct pairs resolved once
+  through the per-pair query) to 0.17 ms. The staged engine (Arabic,
+  Indic, cursive fonts) still keeps its per-instance values (pair
+  adjustments, mark anchors, single adjustments, advances) on the
+  face.
 - **Shared nodes.** `glyph_node` returns an owned node, so every call
   allocates and fills a path. `glyph_node_shared` /
   `shape_to_nodes` hand out one `Arc<Node>` per (glyph, size,
-  instance): a repeat frame is a hash lookup per glyph. Of the 82 ns
-  per glyph of a warm `shape_to_nodes` frame, shaping is 53 ns, the
-  node lookup 18 ns, the cache key and the output record 11 ns.
+  instance): a repeat frame is a hash lookup per glyph. Of the 78 ns
+  per glyph of a warm `shape_to_nodes` frame, shaping is 38 ns, the
+  node lookup 12 ns, the cache key and the output record the rest.
 - **A cache by default.** Faces start on a process-wide, 4 MiB
   `OutlineCache`, so the owned entry points stop re-walking outlines
   without the caller attaching anything.
