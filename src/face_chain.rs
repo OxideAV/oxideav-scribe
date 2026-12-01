@@ -141,6 +141,9 @@ fn uses_cluster_model(script: intl::unicode::script::Script) -> bool {
 #[derive(Debug)]
 pub struct FaceChain {
     faces: Vec<Face>,
+    /// Segment widths the paragraph layout measured on this chain,
+    /// kept between calls (see [`crate::paragraph`]).
+    measures: std::sync::Mutex<crate::paragraph::MeasureMemo>,
 }
 
 impl FaceChain {
@@ -149,7 +152,13 @@ impl FaceChain {
     pub fn new(primary: Face) -> Self {
         Self {
             faces: vec![primary],
+            measures: Default::default(),
         }
+    }
+
+    /// The kept layout measurements of this chain.
+    pub(crate) fn measures(&self) -> &std::sync::Mutex<crate::paragraph::MeasureMemo> {
+        &self.measures
     }
 
     /// Append a fallback face to the end of the chain. Builder-style:

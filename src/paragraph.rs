@@ -170,13 +170,90 @@ pub struct LaidOutLine {
     pub paragraph: usize,
 }
 
-/// Segment widths and joint interactions, remembered for a document.
+/// What the measurements of a [`MeasureMemo`] were taken under:
+/// every face of the chain (by its never-reused id) at its installed
+/// variation instance, the pixel size and the shaping options. A
+/// width is only reused under exactly the same tag.
+#[derive(Debug, Clone, PartialEq)]
+struct MemoTag {
+    faces: Vec<(u64, crate::outline_cache::InstanceKey)>,
+    size_bits: u32,
+    shape: ShapeOptions,
+}
+
+impl MemoTag {
+    fn of(chain: &FaceChain, size_px: f32, shape: &ShapeOptions) -> Self {
+        Self {
+            faces: (0..chain.len())
+                .map(|i| {
+                    let face = chain.face(i as u16);
+                    (face.id(), face.instance_key().clone())
+                })
+                .collect(),
+            size_bits: size_px.to_bits(),
+            shape: shape.clone(),
+        }
+    }
+}
+
+/// Segment widths and joint interactions a [`FaceChain`] keeps between
+/// [`layout_text`] calls, so laying the same text out again (every
+/// frame of a user interface) measures nothing twice.
+///
+/// Bounded: more than [`MAX_KEPT_SEGMENTS`] segments or
+/// [`MAX_KEPT_SEGMENT_BYTES`] of segment text and the memo is dropped
+/// instead of kept. Valid only under its [`MemoTag`]; a call under
+/// another tag starts empty and replaces it.
+#[derive(Debug, Default)]
+pub(crate) struct MeasureMemo {
+    tag: Option<MemoTag>,
+    segments: HashMap<String, (f32, f32)>,
+    joints: HashMap<(char, char), f32>,
+    singles: HashMap<char, f32>,
+    /// Total length of the keys of `segments`.
+    segment_bytes: usize,
+}
+
+/// Most segments a chain keeps between calls.
+const MAX_KEPT_SEGMENTS: usize = 16_384;
+
+/// Most segment text, in bytes, a chain keeps between calls.
+const MAX_KEPT_SEGMENT_BYTES: usize = 512 << 10;
+
+impl MeasureMemo {
+    /// Take the chain's kept measurements if they were made under
+    /// `tag`; otherwise start empty.
+    fn take(chain: &FaceChain, tag: &MemoTag) -> Self {
+        let mut kept = chain.measures().lock().unwrap_or_else(|e| e.into_inner());
+        if kept.tag.as_ref() == Some(tag) {
+            std::mem::take(&mut *kept)
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Hand the measurements back to the chain for the next call.
+    fn keep(mut self, chain: &FaceChain, tag: MemoTag) {
+        if self.segments.len() > MAX_KEPT_SEGMENTS || self.segment_bytes > MAX_KEPT_SEGMENT_BYTES {
+            return;
+        }
+        let mut kept = chain.measures().lock().unwrap_or_else(|e| e.into_inner());
+        // Another call under the same tag finished first with more.
+        if kept.tag.as_ref() == Some(&tag) && kept.segments.len() >= self.segments.len() {
+            return;
+        }
+        self.tag = Some(tag);
+        *kept = self;
+    }
+}
+
+/// Segment widths and joint interactions, remembered for a document
+/// (and, through the chain's [`MeasureMemo`], between calls).
 struct Widths<'a> {
     chain: &'a FaceChain,
     size_px: f32,
     shape: &'a ShapeOptions,
-    segments: HashMap<String, (f32, f32)>,
-    joints: HashMap<(char, char), f32>,
+    memo: MeasureMemo,
 }
 
 impl Widths<'_> {
@@ -198,7 +275,7 @@ impl Widths<'_> {
     /// `(width, width without the trailing white space)` of a segment
     /// shaped on its own.
     fn segment(&mut self, text: &str) -> Result<(f32, f32), Error> {
-        if let Some(&w) = self.segments.get(text) {
+        if let Some(&w) = self.memo.segments.get(text) {
             return Ok(w);
         }
         let full = self.measure(text)?;
@@ -208,8 +285,9 @@ impl Widths<'_> {
         } else {
             (full, self.measure(visible)?)
         };
-        if self.segments.len() < 65_536 {
-            self.segments.insert(text.to_string(), w);
+        if self.memo.segments.len() < 65_536 {
+            self.memo.segment_bytes += text.len();
+            self.memo.segments.insert(text.to_string(), w);
         }
         Ok(w)
     }
@@ -219,18 +297,28 @@ impl Widths<'_> {
         if a.is_whitespace() && b.is_whitespace() {
             return Ok(0.0);
         }
-        if let Some(&d) = self.joints.get(&(a, b)) {
+        if let Some(&d) = self.memo.joints.get(&(a, b)) {
             return Ok(d);
         }
         let pair: String = [a, b].into_iter().collect();
-        let mut one = [0u8; 4];
-        let d = self.measure(&pair)?
-            - self.measure(a.encode_utf8(&mut one))?
-            - self.measure(b.encode_utf8(&mut one))?;
-        if self.joints.len() < 65_536 {
-            self.joints.insert((a, b), d);
+        let d = self.measure(&pair)? - self.single(a)? - self.single(b)?;
+        if self.memo.joints.len() < 65_536 {
+            self.memo.joints.insert((a, b), d);
         }
         Ok(d)
+    }
+
+    /// Width of one character shaped on its own.
+    fn single(&mut self, c: char) -> Result<f32, Error> {
+        if let Some(&w) = self.memo.singles.get(&c) {
+            return Ok(w);
+        }
+        let mut one = [0u8; 4];
+        let w = self.measure(c.encode_utf8(&mut one))?;
+        if self.memo.singles.len() < 65_536 {
+            self.memo.singles.insert(c, w);
+        }
+        Ok(w)
     }
 }
 
@@ -247,17 +335,31 @@ pub fn layout_text(
     size_px: f32,
     opts: &LayoutOptions,
 ) -> Result<Vec<LaidOutLine>, Error> {
-    let mut lines = Vec::new();
     if text.is_empty() || size_px <= 0.0 || !size_px.is_finite() {
-        return Ok(lines);
+        return Ok(Vec::new());
     }
+    let tag = MemoTag::of(chain, size_px, &opts.shape);
     let mut widths = Widths {
         chain,
         size_px,
         shape: &opts.shape,
-        segments: HashMap::new(),
-        joints: HashMap::new(),
+        memo: MeasureMemo::take(chain, &tag),
     };
+    let lines = layout_measured(&mut widths, text, opts);
+    // Kept whether or not this call succeeded: every width in it is a
+    // true measurement.
+    widths.memo.keep(chain, tag);
+    lines
+}
+
+/// [`layout_text`] over a set of remembered widths.
+fn layout_measured(
+    widths: &mut Widths<'_>,
+    text: &str,
+    opts: &LayoutOptions,
+) -> Result<Vec<LaidOutLine>, Error> {
+    let (chain, size_px) = (widths.chain, widths.size_px);
+    let mut lines = Vec::new();
     let limit = (opts.max_extent > 0.0 && opts.max_extent.is_finite()).then_some(opts.max_extent);
     let mut index = 0usize;
     let mut after_cr = false;
@@ -277,9 +379,9 @@ pub fn layout_text(
             .base_level
             .unwrap_or_else(|| crate::bidi::paragraph_level(body));
         let first = lines.len();
-        for (range, forced) in break_lines(&mut widths, body, limit)? {
+        for (range, forced) in break_lines(widths, body, limit)? {
             lines.push(set_line(
-                chain, text, size_px, opts, &widths, offset, range, level, forced, index,
+                chain, text, size_px, opts, widths, offset, range, level, forced, index,
             )?);
         }
         if lines.len() == first {

@@ -104,6 +104,9 @@ fn shaped_gids(chain: &FaceChain, text: &str) -> Vec<(u16, u16)> {
 }
 
 fn bench_chain(filter: &Option<String>, label: &str, chain: &mut FaceChain, text: &str) {
+    // Faces start on the process-wide cache; the first pass measures
+    // without one.
+    chain.set_outline_cache(None);
     bench_chain_once(filter, label, chain, text);
     chain.set_outline_cache(Some(Arc::new(OutlineCache::default())));
     bench_chain_once(filter, &format!("{label} [cache]"), chain, text);
@@ -152,6 +155,8 @@ fn main() {
         } else {
             Face::from_ttf_bytes(bytes.to_vec()).unwrap()
         };
+        // Uncached first (faces start on the process-wide cache).
+        face.set_outline_cache(None);
         let labels = ui_frame_labels();
         // Glyph ids via the per-face cmap, resolved outside the timing.
         let mut gids: Vec<u16> = Vec::new();
@@ -201,6 +206,7 @@ fn main() {
         );
         if !otf {
             let mut chain = FaceChain::new(Face::from_ttf_bytes(bytes.to_vec()).unwrap());
+            chain.set_outline_cache(None);
             report(
                 &filter,
                 &format!("{label}: shape+draw frame"),

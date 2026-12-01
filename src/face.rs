@@ -140,6 +140,10 @@ pub struct Face {
     plan: LayoutPlan,
     /// Shared outline cache, when the caller attached one.
     outline_cache: Option<Arc<OutlineCache>>,
+    /// Whether any glyph of the face can draw as something other than
+    /// its outline (colour bitmaps, colour layers, paint graphs) —
+    /// fixed by the font's tables, asked once.
+    has_color_glyphs: bool,
 }
 
 /// Content-derived identity: a digest of the font's leading bytes (up
@@ -218,6 +222,7 @@ impl Face {
             italic_angle,
             weight_class,
             default_coords,
+            has_color_glyphs,
         ) = {
             let f = font.ttf().expect("constructed as TrueType");
             (
@@ -229,6 +234,7 @@ impl Face {
                 f.italic_angle(),
                 f.weight_class(),
                 f.variation_coords().to_vec(),
+                f.has_color_bitmaps() || f.has_color_layers() || f.has_colr_v1(),
             )
         };
         let stable_id = compute_stable_id(font.bytes(), FaceKind::Ttf, subfont_index);
@@ -254,6 +260,7 @@ impl Face {
             tables: LazyTables::default(),
             plan: LayoutPlan::new(),
             outline_cache: Some(OutlineCache::process_default().clone()),
+            has_color_glyphs,
         })
     }
 
@@ -306,6 +313,7 @@ impl Face {
             tables: LazyTables::default(),
             plan: LayoutPlan::new(),
             outline_cache: Some(OutlineCache::process_default().clone()),
+            has_color_glyphs: false,
         })
     }
 
@@ -423,6 +431,11 @@ impl Face {
                 || f.has_colr_v1()
                 || f.has_svg()
         })
+    }
+
+    /// The installed variation instance as a comparable key.
+    pub(crate) fn instance_key(&self) -> &InstanceKey {
+        &self.instance
     }
 
     /// The face's kept shaping plan (only meaningful together with
@@ -1700,12 +1713,12 @@ impl Face {
         if size_px <= 0.0 || !size_px.is_finite() {
             return None;
         }
-        // A colour-bitmap face resamples a strike per node: worth
-        // keeping the finished node. Outline nodes are built from the
-        // kept font-unit path, which costs what copying a kept node
-        // would.
+        // A colour face resamples a strike or walks a layer list or
+        // paint graph per node: worth keeping the finished node.
+        // Outline nodes are built from the kept font-unit path, which
+        // costs what copying a kept node would.
         if let Some(cache) = &self.outline_cache
-            && self.has_color_bitmaps()
+            && self.has_color_glyphs
         {
             return self
                 .cached_node(cache, glyph_id, size_px)
@@ -1788,7 +1801,8 @@ impl Face {
         // a 32 px bitmap derived from the 109 px strike is the same
         // every time and can be memoised by callers via the wrapping
         // `Group::cache_key` from `Shaper::shape_to_paths`.)
-        if self.has_color_bitmaps()
+        if self.has_color_glyphs
+            && self.has_color_bitmaps()
             && let Ok(Some(cgb)) = self.raster_color_glyph_at(glyph_id, size_px)
             && !cgb.bitmap.is_empty()
         {
@@ -1826,7 +1840,7 @@ impl Face {
         // layer, default palette, black where the font asks for the
         // text foreground colour. Faces without colour layers skip
         // this with one field check.
-        if (self.has_color_layers() || self.has_color_paint_graphs())
+        if self.has_color_glyphs
             && let Some(node) = self.color_glyph_node(glyph_id, size_px, 0, [0, 0, 0, 255])
         {
             return Some(node);

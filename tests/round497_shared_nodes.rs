@@ -296,3 +296,76 @@ fn budget_can_be_changed_and_turned_off() {
     assert!(!Arc::ptr_eq(&a, &b), "a zero budget keeps nothing");
     assert_eq!(cache.stats().entries, 0);
 }
+
+/// `layout_text` keeps what it measured on the chain. A repeat call,
+/// a call after other sizes / options / instances were laid out in
+/// between, and a call on a brand-new chain must all give the same
+/// lines.
+#[test]
+fn kept_layout_measurements_never_change_a_layout() {
+    use oxideav_scribe::{Align, LayoutOptions, ShapeOptions, layout_text};
+
+    let build = |coords: Option<[f32; 2]>| {
+        let mut f = ttf(INTER);
+        if let Some(c) = coords {
+            f.set_variation_coords(&c).unwrap();
+        }
+        FaceChain::new(f).push_fallback(ttf(DEJAVU))
+    };
+    let text = "Sphinx of black quartz, judge my vow!\nAV To fi é ế — الخطّ العربي فنٌّ \
+                وتصميم, שלום עולם.\tTabbed\ttext and a verylongwordthatdoesnotfitonasinglelineatall.";
+    let cases: Vec<(f32, LayoutOptions, Option<[f32; 2]>)> = vec![
+        (16.0, LayoutOptions::new(180.0), None),
+        (
+            16.0,
+            LayoutOptions::new(90.0).with_align(Align::Justify),
+            None,
+        ),
+        (11.5, LayoutOptions::new(180.0), None),
+        (
+            16.0,
+            LayoutOptions::new(180.0)
+                .with_shape_options(ShapeOptions::new().with_feature(*b"kern", false)),
+            None,
+        ),
+        (16.0, LayoutOptions::new(180.0), Some([14.0, 800.0])),
+        (16.0, LayoutOptions::new(f32::INFINITY), Some([14.0, 800.0])),
+    ];
+    let fresh: Vec<String> = cases
+        .iter()
+        .map(|(size, opts, coords)| {
+            debug(&layout_text(&build(*coords), text, *size, opts).unwrap())
+        })
+        .collect();
+    assert_ne!(fresh[0], fresh[2]);
+    assert_ne!(fresh[0], fresh[3], "kerning off must move something");
+    assert_ne!(fresh[0], fresh[4]);
+
+    // One chain through every case, three times over, each twice in a
+    // row (the second call reads what the first kept).
+    let mut chain = build(None);
+    for round in 0..3 {
+        for (i, (size, opts, coords)) in cases.iter().enumerate() {
+            match coords {
+                Some(c) => chain.face_mut(0).set_variation_coords(c).unwrap(),
+                None => chain.face_mut(0).clear_variation_coords(),
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    debug(&layout_text(&chain, text, *size, opts).unwrap()),
+                    fresh[i],
+                    "round {round}, case {i}"
+                );
+            }
+        }
+    }
+    // Other text under the same settings shares the kept widths.
+    let other = "judge my vow, black quartz! To AV";
+    let opts = LayoutOptions::new(120.0);
+    chain.face_mut(0).clear_variation_coords();
+    let warm = debug(&layout_text(&chain, other, 16.0, &opts).unwrap());
+    assert_eq!(
+        warm,
+        debug(&layout_text(&build(None), other, 16.0, &opts).unwrap())
+    );
+}

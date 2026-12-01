@@ -505,6 +505,13 @@ reference tool.
 
 ## Performance
 
+Nothing on the drawing path is derived twice: the font is parsed once
+per face, per-face facts are computed once, per-instance positioning
+values once per installed instance, outlines once per (glyph,
+instance), finished nodes once per (glyph, instance, size), layout
+measurements once per chain state. The sections below give the
+measurements, newest first.
+
 A `Face` never re-parses its font. Before this was so, every
 `glyph_node` call parsed the whole font (twice for a TrueType face —
 once to ask about colour bitmaps, once for the outline), so a frame's
@@ -540,6 +547,76 @@ of a PNG decode).
 Face construction is unchanged (about 0.19 ms for DejaVu Sans, 0.11 ms
 for Inter Variable with `oxideav-ttf` 0.1.8, which parses every table
 up front); it is paid once per face.
+
+### A frame of text
+
+`cargo bench --bench frame` draws what an immediate-mode toolkit draws
+every frame — a text field plus thirty labelled buttons, 652 glyphs —
+through each entry point, cold (a new face, nothing kept) and warm.
+Std-only timing, release, fastest of 15 batches on a shared build
+machine, against the released `oxideav-ttf` 0.1.9 / `oxideav-otf`
+0.1.6; "before" is the previous commit series (`edcaccb`) built the
+same way with the same bench.
+
+| case | before | now |
+|------|-------:|----:|
+| `glyph_node` per glyph, DejaVu Sans, as constructed | 210 µs (no cache attached) | 55 µs (process-wide cache) |
+| `glyph_node` per glyph, Source Sans 3 (CFF), as constructed | 450 µs | 50 µs |
+| `glyph_node` per glyph, Inter Variable `wght=700`, as constructed | 499 µs | 59 µs |
+| `glyph_node_shared` per glyph, DejaVu Sans | — | 11.6 µs — 18 ns/glyph |
+| same, first frame of a new face | — | 30 µs |
+| shape 31 labels, DejaVu Sans | 36 µs | 35 µs |
+| shape 31 labels, Inter Variable `wght=700` | 19 166 µs | 60 µs |
+| shape + `shape_to_paths`, DejaVu Sans, cache attached | 136 µs | 111 µs |
+| shape + `shape_to_nodes`, DejaVu Sans | — | 54 µs — 82 ns/glyph |
+| shape + `shape_to_paths`, Inter Variable `wght=700` | 19 452 µs | 153 µs |
+| shape + `shape_to_nodes`, Inter Variable `wght=700` | — | 87 µs |
+| same, first frame after the instance was installed | 19 116 µs | 3 024 µs |
+| `glyph_node` per glyph, paint-graph colour font (600 glyphs), cache attached | 47 µs (outlines only) | 36 µs (graphs walked once) |
+| mixed-script page (Latin, Arabic, Hebrew, Greek, Cyrillic; 2 955 characters, 60 lines) through `layout_text`, repeated | 1 036 µs | 542 µs |
+| same, first layout on a new chain | 1 091 µs | 1 051 µs |
+
+What changed:
+
+- **Variation instances.** Shaping at a non-default instance asked the
+  font parser for the varied pair adjustment of every glyph pair, and
+  the parser reads the `GDEF` item variation store from the table on
+  every such call — 29 µs per pair. The face now keeps those values
+  (pair adjustments, mark anchors, single adjustments, advances) for
+  the installed instance, so each distinct pair is resolved once. The
+  first frame after a face or instance change still pays that 29 µs
+  for each of its ~100 distinct pairs: 3.0 of the 3.1 ms above. That
+  remainder is inside the font parser.
+- **Shared nodes.** `glyph_node` returns an owned node, so every call
+  allocates and fills a path. `glyph_node_shared` /
+  `shape_to_nodes` hand out one `Arc<Node>` per (glyph, size,
+  instance): a repeat frame is a hash lookup per glyph. Of the 82 ns
+  per glyph of a warm `shape_to_nodes` frame, shaping is 53 ns, the
+  node lookup 18 ns, the cache key and the output record 11 ns.
+- **A cache by default.** Faces start on a process-wide, 4 MiB
+  `OutlineCache`, so the owned entry points stop re-walking outlines
+  without the caller attaching anything.
+- **Layout measurements kept on the chain.** `layout_text` measures
+  each segment and each joint between segments by shaping it; the
+  chain now keeps those widths between calls (per face set, variation
+  instance, size and shaping options; at most 16 384 segments / 512 KiB
+  of segment text), so laying the same paragraphs out again shapes
+  each line once and measures nothing. Single-character widths needed
+  for joints are measured once per character instead of once per
+  joint.
+
+Line length does not change the cost per character: one unbroken line
+of 1 000 / 10 000 / 100 000 Latin characters shapes at 23 / 22 / 22
+ns per character (DejaVu Sans) and of Arabic characters at 131 / 128 /
+125 ns (Noto Sans Arabic); `layout_text` of the 100 000-character
+line at 480 px takes 80 ns (Latin) and 286 ns (Arabic) per character.
+
+Memory: after the frames above the cache holds 66 entries, 48 KiB
+(33 distinct glyphs: an outline and a node each) for DejaVu Sans and
+434 entries, 170 KiB for the colour font. The bounds are the cache
+budget (4 MiB for the process-wide cache, all faces together), 16 384
+entries per kind of instance-dependent positioning value per face, and
+the layout-measurement limits above per chain.
 
 ### Shaping and layout
 

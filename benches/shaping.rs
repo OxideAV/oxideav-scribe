@@ -189,7 +189,9 @@ fn main() {
         ("Inter Variable", ttf(INTER)),
         ("Source Sans 3 (CFF)", otf(SOURCE_SANS)),
     ] {
-        let chain = FaceChain::new(face);
+        // Outline retrieval itself: no cache.
+        let mut chain = FaceChain::new(face);
+        chain.set_outline_cache(None);
         let Ok(shaped) = chain.shape(LATIN, 16.0) else {
             continue;
         };
