@@ -325,11 +325,15 @@ fn layer_outlines_go_through_the_outline_cache() {
         assert_eq!(format!("{:?}", cached.glyph_node(f.a, 18.0)), want);
     }
     let s = cache.stats();
-    // Three layer outlines decoded once, then reused twice each.
-    assert_eq!((s.misses, s.hits), (3, 6));
-    // The same layer glyph drawn on its own shares the entry.
+    // First draw: the finished node and its three layer outlines are
+    // built once (four misses). The second and third draw find the
+    // kept node (two hits) and touch no outline.
+    assert_eq!((s.misses, s.hits), (4, 2));
+    // The same layer glyph drawn on its own is a new node (one miss)
+    // built from the layer's kept outline (one hit).
     cached.glyph_node(f.o, 30.0);
-    assert_eq!(cache.stats().misses, 3);
+    let s = cache.stats();
+    assert_eq!((s.misses, s.hits), (5, 3));
 }
 
 /// A base glyph with no paintable layer falls back to its outline, and
