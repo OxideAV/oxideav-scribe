@@ -409,3 +409,21 @@ fn instance_advances_are_applied_exactly_once() {
         debug(&shaped)
     );
 }
+
+/// The italic angle a face reports is read from the `post` table
+/// header at construction (without decoding the glyph names); it is
+/// the value the font parser gives.
+#[test]
+fn italic_angle_matches_the_parsed_post_table() {
+    const MONO: &[u8] = include_bytes!("fixtures/DejaVuSansMono.ttf");
+    const OBLIQUE: &[u8] = include_bytes!("fixtures/DejaVuSansMono-Oblique.ttf");
+    const ARABIC: &[u8] = include_bytes!("fixtures/NotoSansArabic-Regular.ttf");
+    let mut slanted = 0;
+    for bytes in [DEJAVU, MONO, OBLIQUE, INTER, ARABIC, COLOR] {
+        let face = ttf(bytes);
+        let parsed = face.with_font(|f| f.italic_angle()).unwrap();
+        assert_eq!(face.italic_angle().to_bits(), parsed.to_bits());
+        slanted += usize::from(parsed != 0.0);
+    }
+    assert!(slanted >= 1, "the oblique fixture has a non-zero angle");
+}

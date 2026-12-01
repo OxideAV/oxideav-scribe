@@ -180,6 +180,16 @@ fn cache_key_seed(stable_id: u64) -> std::hash::DefaultHasher {
     h
 }
 
+/// `italicAngle` of the `post` table (a 16.16 fixed-point number of
+/// degrees at byte 4 of the table header; `docs/text/opentype/
+/// otspec-post.html`), or `0.0` without a `post` table.
+fn post_italic_angle(bytes: &[u8], header_offset: usize) -> f32 {
+    crate::variations::find_table(bytes, b"post", header_offset)
+        .and_then(|post| post.get(4..8))
+        .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f32 / 65536.0)
+        .unwrap_or(0.0)
+}
+
 /// Byte offset of collection member `index`'s sfnt header, or `0` when
 /// the buffer is not a collection or the index is out of range.
 fn collection_member_offset(bytes: &[u8], index: Option<u32>) -> usize {
@@ -219,7 +229,6 @@ impl Face {
             descent,
             line_gap,
             family,
-            italic_angle,
             weight_class,
             default_coords,
             has_color_glyphs,
@@ -231,17 +240,21 @@ impl Face {
                 f.descent(),
                 f.line_gap(),
                 f.family_name().map(|s| s.to_string()),
-                f.italic_angle(),
                 f.weight_class(),
                 f.variation_coords().to_vec(),
                 f.has_color_bitmaps() || f.has_color_layers() || f.has_colr_v1(),
             )
         };
         let stable_id = compute_stable_id(font.bytes(), FaceKind::Ttf, subfont_index);
+        let subfont_offset = collection_member_offset(font.bytes(), subfont_index);
+        // Read from the table header: asking the parsed view would
+        // make it decode the whole `post` table, every glyph name
+        // included, for one number.
+        let italic_angle = post_italic_angle(font.bytes(), subfont_offset);
         Ok(Self {
             stable_id,
             key_seed: cache_key_seed(stable_id),
-            subfont_offset: collection_member_offset(font.bytes(), subfont_index),
+            subfont_offset,
             font,
             id: next_face_id(),
             kind: FaceKind::Ttf,

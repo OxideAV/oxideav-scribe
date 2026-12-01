@@ -544,9 +544,9 @@ glyph is the outline walk itself; with a cache, a copy-and-scale of the
 kept path (and, for colour emoji, a resample of the kept strike instead
 of a PNG decode).
 
-Face construction is unchanged (about 0.19 ms for DejaVu Sans, 0.11 ms
-for Inter Variable with `oxideav-ttf` 0.1.8, which parses every table
-up front); it is paid once per face.
+Face construction took about 0.19 ms for DejaVu Sans and 0.11 ms for
+Inter Variable when this table was measured; it is now a few
+microseconds (see "A frame of text").
 
 ### A frame of text
 
@@ -575,6 +575,9 @@ same way with the same bench.
 | `glyph_node` per glyph, paint-graph colour font (600 glyphs), cache attached | 47 µs (outlines only) | 36 µs (graphs walked once) |
 | mixed-script page (Latin, Arabic, Hebrew, Greek, Cyrillic; 2 955 characters, 60 lines) through `layout_text`, repeated | 1 036 µs | 542 µs |
 | same, first layout on a new chain | 1 091 µs | 1 051 µs |
+| build a `Face` from bytes already in memory, DejaVu Sans | 104 µs | 1.2 µs |
+| same, Inter Variable | 59 µs | 2.0 µs |
+| same, Source Sans 3 (CFF) | 10.3 µs | 10.5 µs |
 
 What changed:
 
@@ -596,6 +599,13 @@ What changed:
 - **A cache by default.** Faces start on a process-wide, 4 MiB
   `OutlineCache`, so the owned entry points stop re-walking outlines
   without the caller attaching anything.
+- **Face construction.** The font parser is lazy, but the face asked
+  it for the italic angle while being built, and that answer comes
+  from the `post` table, which the parser decodes whole — every glyph
+  name of a 5 800-glyph font — for one number. The face now reads the
+  angle from the table header itself. (The bench's "build the face"
+  line includes copying the font bytes, 13 µs for DejaVu Sans; the
+  figures above are without the copy.)
 - **Layout measurements kept on the chain.** `layout_text` measures
   each segment and each joint between segments by shaping it; the
   chain now keeps those widths between calls (per face set, variation
