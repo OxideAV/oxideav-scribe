@@ -200,9 +200,9 @@ impl MemoTag {
 /// [`layout_text`] calls, so laying the same text out again (every
 /// frame of a user interface) measures nothing twice.
 ///
-/// Bounded: more than [`MAX_KEPT_SEGMENTS`] segments or
-/// [`MAX_KEPT_SEGMENT_BYTES`] of segment text and the memo is dropped
-/// instead of kept. Valid only under its [`MemoTag`]; a call under
+/// Bounded: more than [`MAX_KEPT_SEGMENTS`] segments (or joints, or
+/// single characters) or [`MAX_KEPT_SEGMENT_BYTES`] of segment text
+/// and the memo is dropped instead of kept. Valid only under its [`MemoTag`]; a call under
 /// another tag starts empty and replaces it.
 #[derive(Debug, Default)]
 pub(crate) struct MeasureMemo {
@@ -234,7 +234,11 @@ impl MeasureMemo {
 
     /// Hand the measurements back to the chain for the next call.
     fn keep(mut self, chain: &FaceChain, tag: MemoTag) {
-        if self.segments.len() > MAX_KEPT_SEGMENTS || self.segment_bytes > MAX_KEPT_SEGMENT_BYTES {
+        if self.segments.len() > MAX_KEPT_SEGMENTS
+            || self.segment_bytes > MAX_KEPT_SEGMENT_BYTES
+            || self.joints.len() > MAX_KEPT_SEGMENTS
+            || self.singles.len() > MAX_KEPT_SEGMENTS
+        {
             return;
         }
         let mut kept = chain.measures().lock().unwrap_or_else(|e| e.into_inner());
