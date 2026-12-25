@@ -24,7 +24,7 @@ oxideav-core = "0.1"
 # at the installed variation instance and reports offsets from the pen
 # position; the shaper relies on both.
 oxideav-ttf = "0.1.10"
-oxideav-otf = "0.1"
+oxideav-otf = "0.1.4"
 # CBDT/CBLC colour-emoji glyphs ship per-glyph PNG byte streams; we
 # decode them to RGBA via the sibling oxideav-png crate. NO external
 # `png` / `image` crate per workspace policy.
