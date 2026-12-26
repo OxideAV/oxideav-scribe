@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/OxideAV/oxideav-scribe/compare/v0.2.0...v0.2.1) - 2026-12-25
+
+### Other
+
+- require oxideav-otf 0.1.4, the first release with the BASE table API
+
 ## [0.2.0](https://github.com/OxideAV/oxideav-scribe/compare/v0.1.10...v0.2.0) - 2026-12-01
 
 ### Other
