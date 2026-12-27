@@ -19,7 +19,7 @@ categories = ["graphics", "rendering", "text-processing"]
 # `Transform2D`) introduced in oxideav-core 0.1.14. Round 8 / #357
 # adds `Group::cache_key` wrapping in `shape_to_paths`, which
 # requires the `cache_key` field landed in oxideav-core 0.1.15.
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 # 0.1.10 is the first release whose run engine (`Font::shape`) measures
 # at the installed variation instance and reports offsets from the pen
 # position; the shaper relies on both.
