@@ -167,7 +167,7 @@ the byte offset of the glyph's cluster in the text). Per call:
 | Arabic, Syriac, N'Ko, Mongolian and other cursive scripts | joining analysis from `Joining_Type` (marks transparent, ZWJ / tatweel join-causing, ZWNJ blocking); `isol` / `fina` / `medi` / `init` each on the glyphs of that form, then `rlig`, `calt`, `liga`, `mset`; `curs`, `kern`, `mark`, `mkmk`; fonts without form features fall back to their Arabic presentation-form glyphs |
 | Hebrew | standard features; points reordered so `ccmp` letter + dagesh / shin-dot compositions match; presentation-form composition when the font cannot attach marks |
 | Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam | the Indic procedure of the OpenType script-development specifications: syllables, base consonant found from the font's own below-base / post-base / pre-base forms, matra and sign reordering by the script's class table, `locl` `nukt` `akhn` `rphf` `rkrf` `pref` `blwf` `abvf` `half` `pstf` `vatu` `cjct` one at a time on their part of the syllable, final reordering (pre-base matra, reph, pre-base-reordering consonant), `init` `pres` `abvs` `blws` `psts` `haln` `calt`, then `kern` `dist` `abvm` `blwm` |
-| Thai, Lao | standard features (the scripts are stored in display order) |
+| Thai, Lao | split SARA AM when both glyphs are present, place its upper mark before tone marks, then apply the font’s standard features |
 | Hangul | jamo composed to syllables when the font has them; standard features |
 | Han, Kana | standard features; `vert` alternates, vertical advances and origins in vertical runs; ideographic variation sequences |
 | Emoji | ZWJ sequences, skin-tone modifiers, flags, keycaps and tag sequences through the font's `GSUB`; presentation selectors steer the colour / text face |
@@ -490,10 +490,10 @@ cannot go stale):
   anchor and overlap. This crate applies mark-to-mark after
   mark-to-base (the documented feature order), so the second mark sits
   on the first.
-- **Thai** (5 runs, Tahoma and Arial Unicode MS): SARA AM decomposition
-  with the nikhahit reordered before a tone mark, and the selection of
-  the legacy private-use glyph variants in fonts without Thai `GSUB`,
-  are not specified in the staged documentation.
+- **Thai** (5 runs, Tahoma and Arial Unicode MS): this measurement
+  predates SARA AM decomposition. Noto Sans Thai and Lao are checked
+  separately on Linux with `hb-shape`. Legacy private-use glyph
+  variants still need separate handling.
 - **Thai tone mark on an above-base vowel** (2 runs, Tahoma): the
   font's `ccmp` swaps the tone mark for a variant glyph and its
   mark-to-mark lookup lists that variant on the vowel sign. The lookup
@@ -766,7 +766,7 @@ println!("{:?}", cache.stats()); // hits, misses, entries, bytes
   ship only AAT tables shape with `cmap` and `hmtx` alone.
 - **Universal Shaping Engine scripts**, **Hangul jamo forms** (`ljmo` /
   `vjmo` / `tjmo` for sequences with no precomposed syllable) and
-  **Thai SARA AM decomposition** — see
+  **legacy Thai private-use variants** — see
   [Shaping conformance](#shaping-conformance).
 - **TrueType bytecode hinting** and **subpixel LCD filtering** —
   deferred.

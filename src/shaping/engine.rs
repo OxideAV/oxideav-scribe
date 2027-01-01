@@ -254,25 +254,62 @@ pub(crate) fn base_glyphs(
     (glyphs, sources)
 }
 
+/// Split the Thai and Lao AM signs before the font sees the tone mark.
+/// The upper component belongs under any existing upper marks. A lower
+/// vowel, base or punctuation stops reordering. Only expand if this
+/// face can draw both pieces (some subset fonts only have AM).
+fn expand_am(out: &mut Vec<RunChar>, rc: RunChar, has: impl Fn(char) -> bool) -> bool {
+    let (mark, vowel, upper) = match rc.ch {
+        '\u{e33}' => ('\u{e4d}', '\u{e32}', '\u{e31}'..='\u{e4e}'),
+        '\u{eb3}' => ('\u{ecd}', '\u{eb2}', '\u{eb1}'..='\u{ece}'),
+        _ => return false,
+    };
+    if !has(mark) || !has(vowel) {
+        return false;
+    }
+    let mut at = out.len();
+    while let Some(prev) = out[..at].last() {
+        // Lao shares the Thai offset pattern, with U+0EBB above.
+        if !upper.contains(&prev.ch)
+            || !matches!(prev.ch as u32 & 0x7f, 0x31 | 0x34..=0x37 | 0x3b | 0x47..=0x4e)
+        {
+            break;
+        }
+        at -= 1;
+    }
+    // The single-face API may supply individual byte offsets instead
+    // of a shared grapheme index. Keep the reordered group together.
+    let cluster = out.get(at).map_or(rc.cluster, |first| first.cluster);
+    for part in &mut out[at..] {
+        part.cluster = cluster;
+    }
+    out.insert(at, RunChar { ch: mark, cluster });
+    out.push(RunChar { ch: vowel, cluster });
+    true
+}
+
 /// Per-font normalisation of a run (see the module docs). Returns
 /// `None` when the run is already in the form the font wants.
 pub(crate) fn normalise_for_font(font: &Font<'_>, chars: &[RunChar]) -> Option<Vec<RunChar>> {
     let has = |c: char| font.glyph_index(c).is_some_and(|g| g != 0);
-    // Nothing to do unless a character is missing from the font or a
-    // combining character is present.
+    // AM needs decomposition even when the font maps it directly.
     let needs = chars.iter().any(|rc| {
         let c = rc.ch;
-        (c as u32) >= 0x300 && (text::ccc(c) != 0 || is_conjoining(c) || !has(c))
+        matches!(c, '\u{e33}' | '\u{eb3}')
+            || (c as u32) >= 0x300 && (text::ccc(c) != 0 || is_conjoining(c) || !has(c))
             || ((c as u32) >= 0xC0 && !has(c))
     });
     if !needs {
         return None;
     }
 
-    // 1. Decompose what the font cannot draw as one glyph.
+    // 1. Expand AM, then decompose missing characters.
     let mut out: Vec<RunChar> = Vec::with_capacity(chars.len() + 4);
     let mut pieces: Vec<char> = Vec::new();
     for rc in chars {
+        if expand_am(&mut out, *rc, has) {
+            continue;
+        }
         if has(rc.ch) || text::is_default_ignorable(rc.ch) {
             out.push(*rc);
             continue;
@@ -1138,6 +1175,31 @@ mod tests {
 
     fn string(chars: &[RunChar]) -> String {
         chars.iter().map(|rc| rc.ch).collect()
+    }
+
+    #[test]
+    fn am_reorders_upper_marks_without_crossing_the_base_or_lower_vowel() {
+        for (input, expected) in [
+            ("น้ำ", "น\u{e4d}\u{e49}า"),
+            ("ก\u{e34}\u{e48}ำ", "ก\u{e4d}\u{e34}\u{e48}า"),
+            ("ต\u{e39}\u{e4a}ำ", "ต\u{e39}\u{e4d}\u{e4a}า"),
+            ("ก\u{e48} ำ", "ก\u{e48} \u{e4d}า"),
+            ("\u{e99}\u{ec8}\u{eb3}", "\u{e99}\u{ecd}\u{ec8}\u{eb2}"),
+        ] {
+            let mut out = Vec::new();
+            for rc in run(input) {
+                if !expand_am(&mut out, rc, |_| true) {
+                    out.push(rc);
+                }
+            }
+            assert_eq!(string(&out), expected);
+            assert!(out.windows(2).all(|w| w[0].cluster <= w[1].cluster));
+        }
+        for missing in ['\u{e32}', '\u{e4d}'] {
+            let mut out = run("ก");
+            assert!(!expand_am(&mut out, run("ำ")[0], |ch| ch != missing));
+            assert_eq!(string(&out), "ก");
+        }
     }
 
     #[test]

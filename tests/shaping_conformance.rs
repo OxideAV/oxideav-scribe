@@ -157,6 +157,15 @@ const FONTS: &[FontSource] = &[
         fixture: false,
     },
     FontSource {
+        key: "notolao",
+        paths: &[
+            "/usr/share/fonts/truetype/noto/NotoSansLao-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansLao-Regular.ttf",
+        ],
+        index: 0,
+        fixture: false,
+    },
+    FontSource {
         key: "arialunicode",
         paths: &[
             "/Library/Fonts/Arial Unicode.ttf",
@@ -619,6 +628,11 @@ const CASES: &[Case] = &[
         "\u{e20}\u{e32}\u{e29}\u{e32}\u{e44}\u{e17}\u{e22}\u{e17}\u{e35}\u{e48}\u{e19}\u{e35}\u{e48}",
         THAI,
     ),
+    case(
+        "lao-am",
+        "\u{e99}\u{eb3} \u{e99}\u{ec8}\u{eb3} \u{e99}\u{eb4}\u{ec8}\u{eb3} \u{e99}\u{ebb}\u{eb3} \u{e99}\u{ebc}\u{eb3}",
+        &["notolao"],
+    ),
     // ---- Hangul -----------------------------------------------------
     case(
         "hangul-syllables",
@@ -1019,11 +1033,8 @@ const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
     // mark-to-mark after mark-to-base (the documented feature order),
     // so the second mark sits on the first.
     ("dejavu", "latin-mark-on-mark"),
-    // Thai: SARA AM decomposition with the nikhahit moved before a
-    // tone mark, and the selection of the legacy private-use glyph
-    // variants (lowered / shifted marks, descender-less consonants)
-    // in fonts without Thai `GSUB` — neither is specified in the
-    // staged documentation.
+    // Historical Thai results on the legacy Mac fonts listed below.
+    // Noto Thai and Lao use AM decomposition without private-use glyphs.
     ("tahoma", "thai-below-vowels"),
     ("tahoma", "thai-sara-am"),
     ("arialunicode", "thai-tone-marks"),
